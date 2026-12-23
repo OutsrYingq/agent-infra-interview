@@ -612,3 +612,169 @@
   - 及格线：指出单测用 SQLite 会掩盖 PG 并发与事务行为差异（必须跑真实 PG/文件 SQLite）、提出多协程并发压测 + 最终余额与流水求和核对的不变量思想。
   - 加分：拿出“基于 `pg_locks` 观测阻塞态的确定性行锁验证（零 Flaky）”解决传统 Barrier 测试死锁难题、提出故障注入测跨存储补偿/Outbox、以及把测试不变量直接复用为生产定时对账器的三层闭环。
   - 红旗：认为“把测试覆盖率刷到 100% + 多写几个 Mock Session 单测就能证明并发安全”；或者以为用 SQLite `:memory:` 起两个 goroutine 就能测出 PostgreSQL 的锁和 WAL 行为。
+
+---
+
+## 4.6 2026 实习一面必考：关系型数据库索引、执行计划与引擎底层
+
+**Q4.21【八股·L2·后端】为什么 MySQL InnoDB 和 PostgreSQL 默认都用 B+ 树做索引，而不用 Hash 表、红黑树或普通 B 树？（从磁盘页/树高 I/O、范围查询、顺序扫描、局部性讲透）**
+
+- **人话版**：数据库索引主体放在磁盘上，最大的性能瓶颈不是内存里的 CPU 比较次数，而是**磁盘随机 I/O 次数**。B+ 树把数据全压到叶子节点、让非叶子节点纯存索引键把单页“扇出”拉到上千，2000 万行数据树高也才 3 层（1–2 次 I/O 就能落袋）；同时叶子节点用双向链表串成有序链，点查、范围查询和 `ORDER BY` 排序一把通吃，这是 Hash 表、红黑树和普通 B 树都做不到的综合最优解。
+- **主线（照这条线讲）**：
+  1. **第一性原理：磁盘按页读取，索引的核心目标是“压低树高 + 兼顾有序范围扫描”**。磁盘一次随机 I/O 耗时在百微秒到毫秒级，比内存慢 4–5 个数量级，因此存储引擎按固定数据页（InnoDB 默认 **16 KiB**，PostgreSQL 默认 **8 KiB**）批量读写磁盘。谁能在一个磁盘页里塞进最多的分支指针（高扇出），谁的树就越矮、I/O 次数就越少。
+  2. **为什么不用 Hash 表？** Hash 索引等值点查确实是 $O(1)$，但哈希打散后**彻底丧失了有序性**——无法支持范围查询（`BETWEEN`、`>`、`<`）、前缀模糊（`LIKE 'abc%'`）、`ORDER BY` 排序和联合索引最左前缀；此外数据倾斜/海量哈希冲突时链表退化严重。因此业务表不会拿它当默认索引（InnoDB 仅在内存里自动维护 Adaptive Hash Index 给高频热点页做辅助加速）。
+  3. **为什么不用红黑树 / AVL（平衡二叉树）？** 二叉树每个节点最多只有 2 个子节点（扇出太小），存 1,000 万行数据树高高达 $\log_2(10^7) \approx 24$ 层，最坏需要 24 次磁盘随机 I/O，根本扛不住。对比之下，InnoDB 一个 16 KiB 非叶子页里，一个 `BIGINT` 主键（8 B）加子页指针（6 B）才 14 B，一页能存约 **1,170 个分支指针**；假设每叶子页存 16 条 1 KiB 数据行，**仅仅 3 层 B+ 树就能装下 $1170 \times 1170 \times 16 \approx 2,190$ 万行数据**！由于根页和二层目录页常驻内存 Buffer Pool，一次点查往往只需 **0–1 次物理磁盘 I/O**。
+  4. **为什么不用普通 B 树（B-Tree），而要升级成 B+ 树？**
+     - **更高扇出、更矮树高**：普通 B 树的每个非叶子节点既存键又存整行数据（或数据指针），严重挤占单页容量，导致扇出暴跌、树高上升、I/O 变多；B+ 树非叶子节点**不存数据行**，把全部空间让给索引键，单页扇出最大化。
+     - **范围查询与顺序扫描碾压**：普通 B 树做 `WHERE id BETWEEN 100 AND 500` 必须做中序遍历，在父子节点之间反复上下跳页，局部性极差；B+ 树把所有叶子节点用**双向链表**顺序串联，找到起点 `100` 后直接沿叶子链表一路向右顺序扫页即可，吃满磁盘顺序预读和 CPU 缓存局部性。
+     - **查询性能稳定**：B 树命中高层节点快、命中底层慢，延迟波动大；B+ 树每次查询都走到叶子层，I/O 次数稳定可控。
+- **补充弹药（追问再掏）**：
+  - **PostgreSQL 索引类型写着 `BTREE`，它其实是 B 树还是 B+ 树？** 这是一面极易踩的术语坑——PG 文档和 DDL 里叫 `B-Tree`，但底层实现（`nbtree`）实际是基于 **Lehman-Yao 算法的高扇出 B+ 树变体**：真正指向堆表元组（`ctid`）的指针都在叶子层，叶子页之间同样用左右兄弟指针相连，且每页额外存一个 **High Key（当前页最大键值）**，允许并发分裂时读者无锁向右滑行定位，并发度比传统锁耦合（Lock Coupling）更高。
+  - **项目真实锚点**：`QuantAgent` 的 HITL 审批列表采用 `(order_col, approval_id)` 复合索引实现 Keyset 游标分页，本质上就是吃透了 B+ 树叶子双向链表“定位起点后纯向右顺序扫 20 条”的物理特性，彻底绕开 `OFFSET` 翻页扫描并丢弃前面几十万行的开销。
+  - **什么时候反过来不用 B+ 树？** 全文检索/JSONB 多值数组包含查询用 **GIN（倒排索引）**；地理空间/范围重叠用 **GiST**；超大规模纯时序追加日志表（几十亿行按时间严格物理有序）用 PG 的 **BRIN（块范围索引）**，几百 KB 就能索引几十 GB 的时序表。
+- **及格线 / 加分 / 红旗**：
+  - 及格线：从磁盘页 I/O 出发，对比淘汰 Hash（不支持范围/排序）、红黑树（树太高 I/O 太多）、普通 B 树（非叶存数据挤占扇出、范围查询需回溯），讲清 B+ 树矮胖+叶子双向链表优势。
+  - 加分：手算出 16 KiB 页 3 层 B+ 树装 2,000 万行的数量级、指出 PG 的 `BTREE` 底层实际是 Lehman-Yao B+ 树变体（带 High Key 提升并发），以及知道 GIN/BRIN 等专用索引边界。
+  - 红旗：说“红黑树查找时间复杂度比 B+ 树差”（两者内存比较次数同为 $O(\log N)$，核心差在磁盘页扇出与 I/O 次数）；或者说“B+ 树是因为查找比 Hash 快才当默认索引”。
+
+---
+
+**Q4.22【八股·L2·后端】什么是聚簇索引（Clustered Index）与非聚簇索引？回表、覆盖索引和索引下推（ICP）各自是怎么提升查询性能的？**
+
+- **人话版**：聚簇索引是“索引和完整数据行长在一起”，非聚簇索引是“书末尾的目录，只告诉你页码，要看正文还得翻回去”——这个翻回去的动作就是**回表**。覆盖索引就是“目录里已经把你要的答案全印齐了，压根不用回表”；索引下推（ICP）则是“翻回正文前，先在目录里顺手把不符合其他条件的条目划掉”，把无用回表砍到最少。
+- **主线（照这条线讲）**：
+  1. **聚簇索引 vs 非聚簇索引（注意区分 MySQL InnoDB 与 PostgreSQL）**：
+     - **MySQL InnoDB（索引组织表 IOT）**：**聚簇索引就是表本身**，叶子节点直接存放完整的行记录，一张表有且仅有一棵（优先用主键；无主键选第一个非空唯一索引；再没有由引擎生成隐藏 6 B `row_id`）。其他所有二级索引都是**非聚簇索引**，叶子节点只存 `索引列 + 主键 ID`（存逻辑主键而不是物理页地址，是为了避免数据页分裂搬家时被迫级联修改全部二级索引！）。
+     - **PostgreSQL（堆表 Heap Table）**：**默认所有索引（含主键）都是非聚簇索引**！完整行存在无序的堆表里，索引叶子统一存指向堆表物理位置的 **`ctid`（块号, 行偏移）**。PG 的 `CLUSTER` 命令只是一次性重排物理页，后续插入并不自动维护聚簇顺序。
+  2. **回表（Bookmark Lookup）为什么昂贵**：在 InnoDB 中用二级索引查 `SELECT * FROM orders WHERE user_id = 42`，先在 `idx_user` 找到 500 个主键 ID，再拿着这 500 个散乱的主键回聚簇索引查 500 次完整行（PG 则是拿 `ctid` 回堆表取元组并验证 MVCC 可见性）。每次回表都极易变成一次离散随机 I/O，一旦需要回表的行数占比过高，优化器干脆放弃索引退回全表扫描。
+  3. **覆盖索引（Covering Index）——直接把回表变成 0**：
+     - 如果查询涉及的全部列（`SELECT`、`WHERE`、`ORDER BY`、`GROUP BY`）都已经被某棵二级索引完整包含，引擎直接从二级索引叶子节点拼出结果返回，**完全跳过回表**。
+     - MySQL `EXPLAIN` 的 `Extra` 出现 **`Using index`** 即命中覆盖索引；PostgreSQL 则显示 **`Index Only Scan`**——但 PG 有一个极重要的专属细节：**PG 索引里不存 `xmin`/`xmax` 事务可见性信息**，必须查每张表伴随的 **Visibility Map（VM）** 确认该堆页全员可见才能跳过回堆；如果 `AUTOVACUUM` 没及时更新 VM，PG 依然要回堆表验可见性（`EXPLAIN ANALYZE` 里看 `Heap Fetches` 是否很大）。
+  4. **索引下推（ICP, Index Condition Pushdown）——大幅减少无效回表**：
+     - 针对联合索引 `(a, b)` 执行 `WHERE a = 1 AND b LIKE '%foo'`：
+       - **无 ICP 时**：存储引擎只用 `a = 1` 定位出 10,000 条记录，把这 10,000 条**全部回表**读出整行交给 Server 层，Server 层再判断 `b LIKE '%foo'` 筛掉 9,950 条，白白浪费 9,950 次随机 I/O。
+       - **开启 ICP（MySQL 5.6+ 默认开启）**：Server 层把 `b LIKE '%foo'` 这条涉及索引列的过滤条件下推给存储引擎；引擎在扫二级索引叶子节点时顺手先过滤 `b`，只对剩下的 50 条做回表（`EXPLAIN` 显示 **`Using index condition`**）。
+- **补充弹药（追问再掏）**：
+  - **为什么 InnoDB 主键强烈推荐自增 `BIGINT` / 趋势递增 ID（如雪花 ID / UUIDv7），尽量别用随机 UUIDv4？** 两个致命原因：① 聚簇索引按主键物理有序存放，随机 UUID 往 B+ 树中间乱插会频繁触发**页分裂（Page Split）**，导致页填充率跌到 50% 左右、写放大和磁盘碎片暴涨；② InnoDB 的**每一棵二级索引的叶子节点都要冗余存一份主键值**，36 B 的字符 UUID（甚至 16 B 二进制）会让所有二级索引体积膨胀数倍，显著拉低 Buffer Pool 缓存命中率！
+  - **PG 11+ 的 `INCLUDE` 覆盖列设计**：如果想在 PG 里用 `Index Only Scan` 覆盖一个辅助展示列 `status`，又不想把它放进 B+ 树排序键增大非叶节点体积，可以用 `CREATE INDEX idx_u ON t(user_id) INCLUDE (status)`，只把 `status` 附在叶子层（InnoDB 无此语法，只能拼进联合索引尾部）。
+  - **项目真实锚点**：`QuantAgent` 的审批列表既要分页展示又要附带最新决策记录，先靠 `(order_col, approval_id)` 复合索引精准定位单页主表记录、再拿 `latest_decision_record_id` 批查 `IN` 消除 N+1，避免无脑 `SELECT *` 跨大表回表与乱序扫描。
+- **及格线 / 加分 / 红旗**：
+  - 及格线：讲清 InnoDB 聚簇索引存完整行、二级索引存主键 ID 需要回表，以及覆盖索引（消灭回表）和 ICP（先在索引层过滤再回表）的核心提速原理。
+  - 加分：点出 PostgreSQL 是堆表+`ctid` 无自动聚簇索引、PG `Index Only Scan` 依赖 Visibility Map（`Heap Fetches`）的底层差异，以及随机 UUIDv4 作 InnoDB 主键引发页分裂和二级索引膨胀的双重代价。
+  - 红旗：认为“一张表可以建多个聚簇索引”；或者以为覆盖索引就是“给 `WHERE` 里的每个字段各自单独建一个单列索引”。
+
+---
+
+**Q4.23【八股·L2·后端】联合索引的最左前缀原则底层原理是什么？实际写 SQL 时哪 7 类常见写法会导致索引失效？**
+
+- **人话版**：联合索引 `(a, b, c)` 就像电话簿先按“姓 `a`”排、同姓里再按“名 `b`”排、同名里再按“手机号 `c`”排——你跳过姓直接找名叫“伟”的人，电话簿压根没法二分查找；你找“姓张且名字大于 M”的人，在名字大于 M 的那一大段里手机号也是乱的，只能用上 `a` 和 `b`。实际写 SQL 时最常踩的 7 类索引失效坑，本质要么是破坏了排序键的原值映射，要么是命中比例太高被优化器主动抛弃。
+- **主线（照这条线讲）**：
+  1. **最左前缀原则的物理排序本质**：联合索引 `(a, b, c)` 的 B+ 树按键元组 `(a, b, c)` 字典序组织——全局只有 `a` 有序；仅在 `a` 取定同一个值时 `b` 才有序；仅在 `(a, b)` 都定值时 `c` 才有序。
+     - **能走索引**：`a = 1`、`a = 1 AND b = 2`、`b = 2 AND a = 1`（查询优化器会自动重排 `AND` 顺序，别被顺序骗了！）、`a = 1 AND b = 2 AND c = 3`。
+     - **范围截断**：`a = 1 AND b > 10 AND c = 3` 中，`a`、`b` 能走 B+ 树范围定位，但 `b > 10` 跨越多个不同 `b` 值，下面对应的 `c` 全局无序，因此 **`c` 无法用于索引定位**（不过 MySQL 仍可通过 ICP 在索引页内顺手过滤 `c = 3`）。注意 `b >= 10` 在边界点 `b = 10` 和 `b IN (10, 20)` 在离散等值点上，优化器可以把 `c` 也纳进定位范围！
+  2. **生产 SQL 中最高频的 7 类索引失效场景**：
+     1. **违反最左前缀**：跳过首列 `a` 直接查 `WHERE b = 2`（注：MySQL 8.0 在首列 `a` 区分度极低如只有男女 2 个枚举值时，可能触发 `Index Skip Scan` 自动改写，但绝大多数业务场景仍会失效）。
+     2. **对索引列做函数调用或算术运算**：如 `WHERE YEAR(created_at) = 2026`、`WHERE price * 2 > 100`。索引树存的是原始列值，套函数后无法映射到原树有序区间。**改法**：把计算移到常量右侧（`created_at >= '2026-01-01' AND created_at < '2027-01-01'`、`price > 50`），或建函数/表达式索引。
+     3. **隐式类型转换或字符集/排序规则不一致**：最经典的坑是 `order_no` 列为 `VARCHAR` 却写 `WHERE order_no = 10001`（漏加引号），MySQL 会按数字比较把字符串列隐式转成浮点（等价 `CAST(order_no AS DOUBLE) = 10001`），直接废掉索引！（反过来整型列传 `'10001'` 则是把常量转整型，索引仍有效）。多表 `JOIN` 时两张表连接列一个是 `utf8mb4_0900_ai_ci`、一个是 `utf8mb4_general_ci` 也会触发隐式转换导致被驱动表索引失效。
+     4. **左模糊或全模糊匹配**：`LIKE '%abc'` 或 `LIKE '%abc%'` 开头不确定，无法定位 B+ 树起点（只有右模糊 `LIKE 'abc%'` 可以走范围索引；需要任意子串模糊匹配应上 PG `pg_trgm` GIN 索引或全文检索）。
+     5. **`OR` 连接了未建索引的列**：`WHERE a = 1 OR d = 2`（`d` 无索引），因为查 `d = 2` 注定全表扫，优化器干脆整条走全表扫描；若两侧都有索引才可能走 `Index Merge`（或改写为 `UNION ALL`）。
+     6. **优化器基于成本（CBO）主动放弃索引（高命中率 / 否定条件）**：用 `!=`、`<>`、`NOT IN`、`IS NOT NULL`、或者查一个命中全表 30%+ 行数的常见状态（如 `status = 'ACTIVE'`）——**语法上并非绝对不能走索引**，而是 CBO 算出海量随机回表的 I/O 代价远超顺序全表扫描，主动切回了 `Seq Scan` / `ALL`。
+     7. **`ORDER BY` 顺序/方向错配或跨两棵索引**：如联合索引 `(a, b)` 却查 `ORDER BY b, a`，或旧版 MySQL 混排 `ORDER BY a ASC, b DESC` 无法顺着单向叶子链扫，触发昂贵的 `Using filesort`（MySQL 8.0+ / PG 均支持建降序索引 `CREATE INDEX ... (a ASC, b DESC)` 解决）。
+- **补充弹药（追问再掏）**：
+  - **高区分度列一定要放联合索引最前面吗？——经典反套路追问！** 答案是**不一定，要结合查询模式按 ESR 原则权衡**：
+    - 如果高频 SQL 是 `WHERE tenant_id = ? AND created_at >= ? ORDER BY created_at DESC`，即使 `tenant_id` 只有 50 个值、区分度远低于 `created_at`，依然必须把 **`tenant_id`（等值列 E）放前面、`created_at`（排序/范围列 S/R）放后面**！如果反过来把高区分度的 `created_at` 放前面，范围查询后后面的 `tenant_id` 就无法定位了。只有在多个列都是**纯等值条件**且单独查询频率相当时，才把区分度高、单列查询多的列放最左。
+  - **项目真实锚点**：`QuantAgent` 的钱包流水和审批列表建联合索引时，严格按 `(account_id, created_at DESC, id DESC)` 排布——先用等值 `account_id` 锁到单个账户，紧跟有序时间与主键做 Keyset 游标分页，既吃满最左前缀又彻底消灭 `filesort`。
+  - **`IS NULL` 会导致索引失效吗？** 常见八股误区！InnoDB 和 PG 的 B+ 树**都会把 `NULL` 存进索引**（InnoDB 放最左端），查 `WHERE col IS NULL` 如果 `NULL` 行数很少，完全能高效走 `ref` 索引！真正容易不走索引的是命中率极高的 `IS NOT NULL`。
+- **及格线 / 加分 / 红旗**：
+  - 及格线：讲清联合索引按 `(a, b, c)` 字典序排列的原理，说出 5–7 类典型失效写法（违背最左前缀、列函数运算、隐式类型转换、左 `%` 模糊、`OR` 无索引列、高命中率 CBO 放弃、`ORDER BY` 错配）。
+  - 加分：分清“语法破坏有序性”与“CBO 算完回表成本主动放弃”的本质区别、破除“高区分度必放最左”和“`IS NULL` 必失效”两大误区，并指出 `WHERE b = 2 AND a = 1` 会被优化器自动重排。
+  - 红旗：背错成“`WHERE b = 2 AND a = 1` 因为书写顺序不对所以索引失效”；或认为 `!=` / `IS NULL` 在语法上永远不可能走索引。
+
+---
+
+**Q4.24【原理·L3·后端】简历写了 PostgreSQL，大厂一面必问对比：PostgreSQL 的 MVCC（堆表 `ctid` + 元组 `xmin`/`xmax` + HOT 更新 + `VACUUM` 膨胀）和 MySQL InnoDB 的 MVCC（聚簇索引 + Undo Log 版本链 + ReadView + Next-Key Lock）底层核心差异是什么？**
+
+- **人话版**：MySQL InnoDB 是“原地改主表，把旧版挪进旁边的 Undo Log 抽屉串成链，靠 ReadView 回溯旧版、靠 Next-Key Lock 锁间隙防幻读”；PostgreSQL 压根没有 Undo Log，每次更新直接把新旧版本**都平铺在堆表里**，靠每行自带的 `xmin`/`xmax` 出生死亡证判可见性——换来的是**瞬间回滚、无间隙锁死锁**，代价则是**非聚簇索引写放大（靠 HOT 抢救）和死元组撑爆表（必须靠 `AUTOVACUUM` 擦屁股）**。
+- **主线（照这条线讲）**：
+  1. **多版本存储模型（一切差异的源头）**：
+     - **MySQL InnoDB**：聚簇索引原地只存**最新版本**；每次 `UPDATE` 覆写原位置，把旧值写进独立回滚段 **Undo Log**，通过隐藏列 `DB_TRX_ID` 和 `DB_ROLL_PTR` 串成历史版本链。优点是主表始终紧凑不膨胀；缺点是长事务回滚要逐条重放 Undo 很慢，且老版本回溯链太长会拖慢并发读。
+     - **PostgreSQL**：**无独立 Undo Log**，所有新旧版本元组（Tuple）平等存在同一个堆表（Heap）物理页里，每条元组头部记录 `xmin`（创建事务号）、`xmax`（删除/更新事务号）和物理地址 `ctid`（页号, 偏移）。`UPDATE` 底层就是“给旧元组打上 `xmax` + 插入一条带新 `xmin` 的新元组”。优点是回滚几乎 O(1) 瞬间完成（只在 CLOG 把该事务标 `Aborted` 即可）；代价是旧元组赖在堆表里占空间。
+  2. **并发控制与防幻读机制（Next-Key Lock vs Snapshot Isolation / SSI）**：
+     - **InnoDB**：快照读靠 **ReadView** 对照版本链可见性；但在 `REPEATABLE READ` 下，**当前读**（`UPDATE`/`DELETE`/`SELECT ... FOR UPDATE`）必须读最新已提交行，为了防幻读引入了 **Next-Key Lock（记录锁 + 间隙锁 Gap Lock）**，副作用是高并发插入极易撞出令人头疼的间隙锁死锁，且应用层“快照读 → 算余额 → UPDATE”仍会静默发生 Lost Update。
+     - **PostgreSQL**：快照读对照事务 Snapshot + CLOG（以及元组头 **Hint Bits** 缓存提交状态免反复查 CLOG）；**没有 Gap Lock**！PG 的 `REPEATABLE READ` 实现为严格 Snapshot Isolation，天生防幻读且遇到并发改同一行直接按 First-Committer-Wins 抛 `40001` 拦住 Lost Update；`SERIALIZABLE` 则靠 **SSI（可串行化快照隔离）**追踪 `SIREAD` 读写依赖环，不阻塞读写只在成环时中止冲突事务。
+  3. **更新写放大与 PG 专属救星——HOT（Heap-Only Tuple）优化**：
+     - **PG 的致命软肋**：因为 PG 所有索引都直接存堆表物理位置 `ctid`，按理说每做一次 `UPDATE` 生成新元组（新 `ctid`），哪怕改的不是索引列，也得把**整张表的所有索引全部插一遍新指针**，引发惨烈的写放大！
+     - **HOT 怎么救场**：当同时满足两个条件——① 本次更新**没动任何被索引的列**；② 新元组能塞进**旧元组所在的同一个 8 KiB 堆页的空闲空间**——PG 就不更新任何索引，只让旧元组的 `ctid` 指向页内新元组形成 HOT 链，查索引仍落到旧槽再页内跳一步拿到新版本，并支持轻量页内修剪（HOT Pruning）。工程上常把高频更新表的 **`fillfactor` 从 100 调低到 70–80**，刻意给每页留出空位吃满 HOT 红利！
+     - **InnoDB 对比**：二级索引存逻辑主键 ID，更新非索引列不碰任何二级索引，天然免疫地址漂移写放大。
+  4. **垃圾回收机制（`VACUUM` 表膨胀 & XID 回绕 vs Undo Purge）**：
+     - **PostgreSQL**：过期死元组（Dead Tuples）不会自动消失，必须依赖后台 **`AUTOVACUUM`** 扫描回收空闲槽位（注意普通 `VACUUM` 只标记空间可复用而不归还操作系统磁盘，只有锁全表的 `VACUUM FULL` 或第三方 `pg_repack` 才缩物理文件）。更要命的是：PG 事务号 `XID` 只有 32 位（有效空间约 20 亿），`AUTOVACUUM` 还肩负把老元组冻结（**Freeze**）防 **Transaction ID Wraparound（事务号回绕停服）** 的重任。一旦线上挂着一个 `idle in transaction` 长事务，全局最老活跃 XID 被钉死，高频更新表就会迅速**表膨胀（Bloat）**，索引和扫描性能断崖崩塌！
+     - **InnoDB**：后台 Purge 线程独立清理无人引用的 Undo Log；同样怕长事务（会导致 Undo 表空间暴涨、历史链拉长），但不会把业务主表本身撑膨胀。
+- **补充弹药（追问再掏）**：
+  - **项目真实锚点**：对照 `QuantAgent` 落到 PG 的表结构设计，这套原理直接对应两条调优动作——① `cash_balances` 和 `positions` 属于“按主键锁行、高频原地更新非索引数值列”的典型热点表，天然吃 **HOT 更新**（配合适当调低 `fillfactor=80` + 严格监控死元组比例）；② `wallet_ledger_entries` 和审批 4 张历史表全是只追加（Append-Only），几乎零更新膨胀，重点只盯 `AUTOVACUUM` 的 Freeze 进度，并给数据库全局配上 `idle_in_transaction_session_timeout` 斩杀异常泄漏事务。
+  - **追问：PG 既然没有 Undo Log，那崩溃恢复靠什么？** 靠 **WAL（Write-Ahead Logging）**！任何数据页和 CLOG 修改前先顺序落盘 WAL（含全页写 Full-Page Writes 防掉电半页撕裂），重启后重放 WAL 即可把已提交事务重做；未提交的事务在 CLOG 里压根没标 Committed，重启后对所有读者天然不可见，连 Undo 回滚都不需要做！
+- **及格线 / 加分 / 红旗**：
+  - 及格线：对比出多版本存放位置（PG 堆表 `xmin`/`xmax` 共存 vs InnoDB 聚簇索引+Undo 链）、PG 依赖 `VACUUM` 清理死元组与表膨胀风险，以及 InnoDB 靠 ReadView + Next-Key Lock。
+  - 加分：讲透 PG 因 `ctid` 物理指针引发的索引写放大及 **HOT 更新 + `fillfactor`** 优化、点出 Hint Bits、32-bit XID 回绕冻结，以及 PG RR 无间隙锁却能凭 `40001` 挡 Lost Update 的语义差异。
+  - 红旗：把 InnoDB 的 Undo Log / Next-Key Lock 套在 PostgreSQL 头上；或者以为 `VACUUM` 执行完就能立刻释放操作系统磁盘空间（普通 `VACUUM` 不缩文件，需 `VACUUM FULL` 或 `pg_repack`）。
+
+---
+
+**Q4.25【八股·L2·后端】MySQL InnoDB 的 Redo Log、Undo Log 和 Binlog 各自干什么？为什么需要“两阶段提交（2PC）”保证崩溃恢复和主从一致？**
+
+- **人话版**：Undo Log 管回滚和 MVCC 读旧版（保原子性）；Redo Log 管把内存脏页修改先顺序落盘防断电丢数（保持久性）；Binlog 是 MySQL Server 层的逻辑流水，管主从复制和按时间点恢复。因为 Redo Log 和 Binlog 分属引擎层和 Server 层两个独立文件，不做两阶段提交（2PC）的话，在写完一个、还没写另一个的瞬间宕机，就会撞出“主库有、从库无”或者“从库有、主库无”的账目分裂事故。
+- **主线（照这条线讲）**：
+  1. **三大日志的核心职责与层级边界**：
+     - **Undo Log（回滚日志，InnoDB 引擎层，逻辑日志）**：记录事务修改的逆操作（`INSERT` 记 `DELETE`，`UPDATE` 记旧值）。负责两件事：① 事务失败时回滚保证 **Atomicity（原子性）**；② 串联历史版本链支撑 **MVCC 快照读**。注意对 Undo 页本身的修改也会记入 Redo Log 保持久。
+     - **Redo Log（重做日志，InnoDB 引擎层，物理逻辑页级日志，固定大小循环写）**：记录“某表空间某数据页某偏移量改成了什么字节”。践行 **WAL（Write-Ahead Logging）**——事务提交时无需把分散在内存 Buffer Pool 里的 16 KiB 随机脏页立刻刷回磁盘，只需把极小的 Redo 记录**顺序追加落盘**即可返回成功，大幅拉高写吞吐同时确保宕机后能重放恢复，保证 **Durability（持久性 / Crash-Safe）**。
+     - **Binlog（归档日志，MySQL Server 层，所有引擎通用，只追加归档写）**：记录表结构的 DDL 和行数据逻辑变更（格式有 `STATEMENT` / `ROW` / `MIXED`，生产一律用 **`ROW`** 避免 `NOW()`/`UUID()` 等不确定函数导致主从漂移）。用于 **主从复制** 和 **基于全量备份 + Binlog 的 PITR（按时间点恢复）**。
+  2. **反证法：为什么没有两阶段提交（2PC）必出主从不一致？**
+     - 假设事务把余额从 100 改成 80：
+       - **先写 Redo Log，后写 Binlog（中间宕机）**：主库重启后 InnoDB 扫到 Redo Log，把主库恢复成了 **80**；但 Binlog 没来得及写，从库压根同步不到这条变更，从库依然是 **100**（或者以后拿 Binlog 恢复新备库也是 100）→ **主库 80、从库 100，裂了！**
+       - **先写 Binlog，后写 Redo Log（中间宕机）**：Binlog 已经落盘并同步给了从库，从库变成了 **80**；但主库重启后 InnoDB 没找到 Redo Log，判定事务未提交，主库回滚成 **100** → **主库 100、从库 80，又裂了！**
+  3. **MySQL 内部 XA 两阶段提交（2PC）流程与崩溃恢复判据**：
+     - **Stage 1（Prepare）**：InnoDB 修改内存脏页，将带统一事务 ID（`XID`）的 Redo Log 刷盘，并将该事务状态置为 **`PREPARE`**。
+     - **Stage 2（Write Binlog）**：Server 层把带同一个 `XID` 的 Binlog 写入并刷盘。
+     - **Stage 3（Commit）**：InnoDB 在 Redo Log 里写入该事务的 **`COMMIT`** 标记，事务提交完成。
+     - **崩溃恢复铁律**：重启扫描 Redo Log——① 看到已 **`COMMIT`**，直接重放；② 看到停在 **`PREPARE`**，拿它的 `XID` 去查 Binlog：**只要 Binlog 里完整存在该 `XID`（含尾部校验），就自动补提交；如果 Binlog 里不存在或不完整，就用 Undo Log 自动回滚！** 由此以 Binlog 完整落盘为唯一原子分界线，100% 锁死主从与崩溃恢复一致。
+  4. **生产持久性配置（“双 1”）与 Group Commit（组提交）优化**：
+     - 金融/账本强一致必配 **`innodb_flush_log_at_trx_commit = 1`**（每次提交 Redo `fsync`）和 **`sync_binlog = 1`**（每次提交 Binlog `fsync`）。
+     - 如果每个并发事务各做 2 次 `fsync`，磁盘 IOPS 会瞬间被拖垮；MySQL 通过 **Binlog Group Commit（Flush / Sync / Commit 三阶段队列）** 将同一微秒内到达的多个并发提交打包成一组，合并成**一次磁盘 `fsync`** 批量刷盘，在严守双 1 零丢数据的同时把并发 TPS 抬高一个数量级。
+- **补充弹药（追问再掏）**：
+  - **横向对比 PostgreSQL 与 SQLite WAL（简历亮点联动）**：为什么 PostgreSQL 不需要这种 Redo + Binlog 两阶段提交？因为 PG 的 **WAL 既是崩溃恢复日志，又直接用于物理流复制**（单一真源日志，不存在跨层双写撕裂；逻辑复制也是从同一条 WAL 解码出来的）。类似地，`Agent Platform` 单副本控制面跑在 SQLite WAL 模式下，只需要在 `synchronous=NORMAL`（仅 Checkpoint 时 `fsync`，高性能但 OS 断电可能丢极少量最新提交）和 `FULL`（每次提交 `fsync`）之间按业务持久性需求做单点权衡。
+  - **小细节加分项**：在 2PC 的 Stage 3（写 Redo `COMMIT` 标记）时，其实并不需要强制再做一次同步 `fsync`！因为只要 Stage 2 的 Binlog 已经完整 `fsync` 落盘，即使 Stage 3 标记没来得及刷盘就断电，重启时看到 `PREPARE + 完整 Binlog` 依然会自动提交，省掉了一半 `fsync` 次数！
+- **及格线 / 加分 / 红旗**：
+  - 及格线：说清三种日志各自作用和层级，用反证法讲明白单阶段先写谁都会主从不一致，并准确描述 `Prepare -> Binlog -> Commit` 流程及重启按 Binlog 完整性裁决 `PREPARE` 的规则。
+  - 加分：讲出“双 1”参数、Binlog Group Commit 合并 `fsync`、Stage 3 可免额外 `fsync` 的原因，以及横向对比 PostgreSQL 单 WAL 无内部 2PC 负担。
+  - 红旗：把 Redo Log 和 Undo Log 搞反；或者说“两阶段提交是为了解决主库和从库之间的网络分布式事务”（错！这里的 2PC 是主库单机内部 InnoDB 引擎与 Server 层之间的日志一致性协议，主从复制默认是异步/半同步的）。
+
+---
+
+**Q4.26【实战·L3·后端】线上有一条慢查询跑了 3 秒，如何用 `EXPLAIN` / `EXPLAIN ANALYZE` 一步步看懂执行计划（Seq Scan vs Index Scan / type / key / rows / Extra / Buffers）并做索引与 SQL 调优？**
+
+> 场景白话：面试官扔给你一条跑了 3 秒的线上慢查询（比如查某用户近三个月的审批/交易分页列表，或者多表关联统计），问你拿到 SQL 后怎么不靠猜、按标准排障步骤看懂执行计划并把它压回 20 毫秒以内。这题考的是把八股里的索引和引擎原理，落地成真正能上生产动刀的排障手艺。
+
+- **人话版**：看执行计划千万别只背名词，按三步抓凶手：**先跑带真实统计的 `EXPLAIN ANALYZE`（PG 必加 `BUFFERS`）看耗时和读页数真正花在哪；再盯死扫描方式、索引命中长度、估行偏差和排序/临时表五个信号；最后按“改写 SQL 救索引 → 按 ESR 建联合/覆盖索引 → 治深分页和统计信息”顺序精准下刀**，全程避开高峰锁表红线。
+- **主线（照这条线讲）**：
+  1. **第一步：先拿真实执行剖面，绝不盲信静态 `EXPLAIN` 估行**
+     - 普通 `EXPLAIN` 只走优化器静态估算，线上统计信息一旦过期，估出来 100 行实际可能扫了 100 万行。
+     - PostgreSQL 优先跑 **`EXPLAIN (ANALYZE, BUFFERS)`**，MySQL 8.0+ 跑 **`EXPLAIN ANALYZE`**（注意：涉及 `UPDATE`/`DELETE` 或测试调优时务必套在 `BEGIN; ... ROLLBACK;` 里，且避免业务高峰直接打生产大表）。重点先抓顶层和每个算子的 **`Actual Time`**、**`Actual Rows × Loops`** 和 **`Buffers: shared hit / read`**（立刻分清是 CPU 排序慢，还是海量物理磁盘页读 `shared read` 拖垮的）。
+  2. **第二步：30 秒盯死 5 个核心信号字段定位根因**
+     - **信号 1（扫描方式：MySQL `type` / PG Scan Node）**：MySQL 生产查询至少应落在 `const`/`eq_ref`/`ref`/`range`；见 **`ALL`**（全表扫描）或 **`index`**（全索引扫描）直接标红。PG 重点看是否退化成 **`Seq Scan`**，如果走 **`Index Only Scan`** 还要扫一眼 `Heap Fetches`——数值很大说明表太久没 `VACUUM` 更新 Visibility Map，名义上只扫索引实际全回堆表了！
+     - **信号 2（索引真用上了几列：MySQL `key` & `key_len` / PG `Index Cond` vs `Filter`）**：MySQL 别只看 `key` 非空，要用 **`key_len`** 算清联合索引到底用到了前几列（是不是在范围列或隐式转换处半路断了）。PG 盯死 **`Index Cond`**（真走 B+ 树定位）与 **`Filter`**（扫出来再逐行扔掉）——看到 `Rows Removed by Filter: 480000` 就是典型的漏列或条件失效。
+     - **信号 3（预估 vs 实际行数暴差：`rows` vs `Actual Rows`）**：如果估算和实际差了 2–3 个数量级，优化器极易选错连接算法（比如本该 `Hash Join` 却选了 `Nested Loop` 循环扫了几万次），往往是统计信息过旧或极端数据倾斜。
+     - **信号 4（高危额外开销：MySQL `Extra` / PG Sort & Hash）**：见 MySQL **`Using filesort`**（没吃到索引有序性被迫排序）、**`Using temporary`**（建临时表做聚合/去重），或 PG 出现 **`Sort Method: external merge Disk`**（`work_mem` 不够落盘做外排）立刻列为头号嫌疑；反过来见 `Using index`（覆盖索引）和 `Using index condition`（ICP）是正向健康信号。
+     - **信号 5（扫描放大比：`Rows_examined / Rows_sent`）**：如果扫了 50 万行最终只返回 20 条（典型如 `OFFSET 100000 LIMIT 20` 或高比例无效回表），哪怕挂着索引也会因几十万次随机回表拖到几秒。
+  3. **第三步：按投入产出比排序的五大调优动作**
+     - **改写 SQL 救活已有索引**：把索引列上的函数/算术挪到常量侧、补齐字符串引号消灭隐式转换、把 `SELECT *` 收窄到业务真正展示的列，尽量凑出覆盖索引。
+     - **按 ESR 原则建精准联合索引**：按 **Equal（等值过滤）→ Sort（排序列）→ Range（范围列）** 顺序设计复合索引（PG 可把非过滤展示列放进 `INCLUDE(...)` 拿 `Index Only Scan`），一步把 `Seq Scan + Filesort` 变成零回表、零排序的纯索引顺序扫；严禁为了单个低频查询无节制加索引拖慢写吞吐。
+     - **根治深分页 `OFFSET`**：将 `LIMIT 20 OFFSET 100000` 改为 **Keyset 游标分页**（`WHERE (created_at, id) < (:ts, :id) ORDER BY created_at DESC, id DESC LIMIT 20`）；若产品硬要求跳页，改用**延迟关联**（子查询先走覆盖索引快速跳过并取出 20 个主键 ID，再回表 `JOIN` 拿详情）。
+     - **修统计信息与连接边界**：执行 `ANALYZE` 修正估算偏差；核查多表 JOIN 连接列是否都有索引、类型和字符集/排序规则是否完全一致，避免大表驱动小表。
+     - **拆解复杂大查询 / 消 N+1**：把带多表聚合的大 SQL 拆为“主表精准分页 + 收集 ID 后 `WHERE id IN (...)` 批量补全”。
+- **补充弹药（追问再掏）**：
+  - **项目真实锚点**：`QuantAgent` 的审批列表页就是典型实战样本——前端要按时间倒序分页并展示每笔审批的最新决策。靠 **`(order_col, approval_id)` 复合索引 + Keyset 游标分页** 把扫描行数锁死在单页 20 行（`Buffers` 读页常数级、零 `Sort`），再用 **`latest_decision_record_id` 批查 `IN`** 一次补齐关联记录彻底消掉 N+1，从根上杜绝了深分页与回表雪崩。
+  - **生产上线索引的防锁表红线（面试官极看重工程素养）**：绝不能在生产大表上裸跑 `CREATE INDEX idx ...`！在 PostgreSQL 中普通 `CREATE INDEX` 会拿 `SHARE` 锁**阻塞该表所有并发写操作**，线上立刻雪崩，必须使用 **`CREATE INDEX CONCURRENTLY`**（不阻塞读写，且建完后检查 `pg_index.indisvalid` 确认没有残留 `INVALID` 索引）；在 MySQL 中确认走 Online DDL（`ALGORITHM=INPLACE, LOCK=NONE`）并在低峰期变更。
+  - **追问：为什么建了完全合规的索引，优化器还是死活不走？** 四条高频排查顺序：① 表总行数太小，顺序扫 2 页比走索引便宜；② 条件筛选度太差（命中超过 15%–25% 行），CBO 判定回表随机 I/O 比全表扫更贵；③ 统计信息严重过期，执行 `ANALYZE` 刷新直方图；④ 确实遭遇特殊数据倾斜且校验过新计划明显更快时，才考虑绑定计划/微调查询或改写覆盖索引（慎用硬编码 `FORCE INDEX`，防止数据分布变化后变成定时炸弹）。
+- **及格线 / 加分 / 红旗**：
+  - 及格线：能按 `EXPLAIN`/`EXPLAIN ANALYZE` 读懂扫描方式（`Seq Scan`/`ALL` vs `Index Scan`/`ref`）、`key`、`rows`、`Using filesort`/`Using temporary`，并给出改 SQL、建联合覆盖索引、治深分页等有效调优动作。
+  - 加分：熟练结合 PG `EXPLAIN (ANALYZE, BUFFERS)`（`shared hit/read`、`Index Cond` vs `Filter`、`Heap Fetches` 与 VM）、MySQL `key_len` 精准判断联合索引命中列数、ESR 建索引原则，以及牢记 **`CREATE INDEX CONCURRENTLY`** 防生产锁表红线。
+  - 红旗：不看执行计划直接拍脑袋说“加个 Redis 缓存”或“给 `WHERE` 里所有字段全建一遍单列索引”；或者在生产大表上直接裸跑 `CREATE INDEX` 不考虑阻塞写入。
