@@ -1,6 +1,6 @@
-# ch07 · 项目深挖：Agent Platform 核心调度与安全桥接
+# ch10 · 项目深挖（上）：Agent Platform 核心调度与安全桥接
 
-> 覆盖：Agent Platform 总体架构演进、有状态工作区调度与故障恢复、多 Agent 配置分发与无感热更新、高密沙箱收敛与零信任进程桥接（共 20 题：Q7.1–Q7.20）。
+> 覆盖：Agent Platform 总体架构演进、有状态工作区调度与故障恢复、多 Agent 配置分发与无感热更新、高密沙箱收敛与零信任进程桥接（共 20 题：Q10.1–Q10.20）。
 > 简历对应锚点：独立主导云原生多编码 Agent 平台 `Agent Platform`（`lorelum/agent-platform`，Go 1.26 + RKE2/K8s + Bubblewrap + SQLite WAL + React），落地 37 篇 ADR；实现基座镜像 `950 MiB -> 171 MiB`、单实例内存 `560 MiB -> 42–102 MiB`、启动耗时 `-54%`；500 轮后台脱离进程强杀压测回收 `P50 1.43 ms` 且僵尸/孤儿/句柄零泄漏。
 > 答案读法：**加粗句连读就是可背的骨架**；正文按工程师对工程师语域写，通用工程词直接用，领域黑话随用随释；宁可写长讲透，不压缩到失真。
 > 术语白话速查：
@@ -21,9 +21,11 @@
 
 ---
 
-## 7.1 项目叙事与总体架构（Q7.1–Q7.4）
+---
 
-**Q7.1【开放·L3·综合】用 30 秒电梯陈述和 3 分钟完整版本介绍一下 Agent Platform，重点讲清楚“为什么不是直接包一层 Docker/SSH 或套现成沙箱框架”。**
+## 10.1 项目叙事与总体架构（Q10.1–Q10.4）
+
+**Q10.1【开放·L3·综合】用 30 秒电梯陈述和 3 分钟完整版本介绍一下 Agent Platform，重点讲清楚“为什么不是直接包一层 Docker/SSH 或套现成沙箱框架”。**
 
 > 场景白话：这是每一轮技术面和总监面的开场必答题。面试官不是在听你背 README，而是在前 3 分钟判断：你解决的到底是不是真问题、系统的核心复杂度长在哪、后面该顺着哪几根线深挖你。
 
@@ -45,7 +47,7 @@
 
 - **面试官连环追问（2–3 跳）**：
   1. **追问 1**：你刚说不用 E2B/MicroVM 也不用纯 Docker+SSH，那你这套 K8s + Bubblewrap 方案跟 Firecracker MicroVM 比，安全边界弱在哪？
-     - **接法**：诚实认账——Bubblewrap + Rootless/Userns 容器本质还是**共享宿主机内核**，防不住 Linux 内核 0-day 逃逸；它的目标边界是**可信组织/单租户多任务隔离 + 凭据不进沙箱 + 防止误操作与供应链投毒**，换来的是毫秒级进程复用（热调用 P50 `3.5 ms`）、OCI 镜像卷零拷贝共享和极低内存开销。如果演进到公有云敌对多租户，底层 Runtime 必须切 Kata Containers 或 Firecracker（对应 Q8.17）。
+     - **接法**：诚实认账——Bubblewrap + Rootless/Userns 容器本质还是**共享宿主机内核**，防不住 Linux 内核 0-day 逃逸；它的目标边界是**可信组织/单租户多任务隔离 + 凭据不进沙箱 + 防止误操作与供应链投毒**，换来的是毫秒级进程复用（热调用 P50 `3.5 ms`）、OCI 镜像卷零拷贝共享和极低内存开销。如果演进到公有云敌对多租户，底层 Runtime 必须切 Kata Containers 或 Firecracker（对应 Q11.16）。
   2. **追问 2**：一个人做这么多模块，你的设计是先画大蓝图再写，还是迭代长出来的？
      - **接法**：纯演进长出来的。最初就是单容器塞全套运行时的朴素版；内存爆了才拆 Central Paseo 和 OCI 镜像卷；配置写坏容器、重启卡死才补 5 态 FSM 和 AST 脱敏；压测发现 `setsid` 进程杀不干净才引入 Subreaper + `Waitid`。37 篇 ADR 记录的就是每次架构拐点为什么要拆、放弃了什么。
 
@@ -54,9 +56,7 @@
   - **加分**：能主动对比“为什么不是通用沙箱/直接 SSH”、讲出“先胖后瘦”的演进主线，并在结尾主动给面试官递深挖钩子。
   - **红旗**：上来背一堆技术名词却说不清业务场景；夸大安全边界把 Bubblewrap 吹成能抗内核 0-day；分不清数据面和控制面的职责。
 
----
-
-**Q7.2【原理·L4·架构】Agent Platform 的四层架构（Go 调度中心、独立 LLM 网关、Linux 隔离 Worker、嵌入式 React 控制台）是怎么划清边界的？为什么控制面不拉 Node 子进程，为什么 LLM 网关必须独立部署而不塞进控制面？**
+**Q10.2【原理·L4·架构】Agent Platform 的四层架构（Go 调度中心、独立 LLM 网关、Linux 隔离 Worker、嵌入式 React 控制台）是怎么划清边界的？为什么控制面不拉 Node 子进程，为什么 LLM 网关必须独立部署而不塞进控制面？**
 
 - **人话版**：**架构边界是按“故障爆炸半径、密钥暴露面和 I/O 负载特征”切出来的——控制面管状态与编排绝不掺和重运行时，网关扛高并发长连接且单独兜底上游 API Key，Worker 只当可随时替换的受限执行沙箱。**
 
@@ -77,7 +77,7 @@
 
 - **优势与诚实局限**：
   - **优势**：控制面发版不影响正在跑的 5,000 路 SSE 推理；网关被压满或遭遇恶意大包不影响集群调度；RBAC 最小权限自然成立（Gateway 不能改 Pod，Worker 拿不到上游真实 API Key）。
-  - **诚实局限**：拆成独立组件后增加了跨服务契约维护成本——比如 Gateway 重启后内存配额丢失，需要额外设计 `X-Gateway-Instance-Id` 让 CP 感知并终止孤儿授权（Q8.15）；同时 CP 目前仍是单副本 SQLite，升级 CP 仍会有秒级管理面不可用窗口。
+  - **诚实局限**：拆成独立组件后增加了跨服务契约维护成本——比如 Gateway 重启后内存配额丢失，需要额外设计 `X-Gateway-Instance-Id` 让 CP 感知并终止孤儿授权（Q11.15）；同时 CP 目前仍是单副本 SQLite，升级 CP 仍会有秒级管理面不可用窗口。
 
 - **实测成效**：
   - Control Plane 与 Gateway 完全解耦独立扩缩容和升级；LLM Gateway 最终做到 **11 MB 二进制、7.4 MB 空载内存、4.3 万 QPS、5,000 并发 SSE 配置热更新零断连**；CP 在网关满载压测期间 SQLite 读写与 Reconcile 延迟无抖动。
@@ -93,9 +93,7 @@
   - **加分**：能从 **RBAC 权限边界、密钥暴露面、故障爆炸半径、I/O 负载特征**四个维度解释拆分，并主动说明拆分带来的新一致性问题（如网关重启配额感知）。
   - **红旗**：说“为了微服务化才拆的”；忽略 RBAC 安全边界差异；没意识到拆分后引入的跨服务状态同步代价。
 
----
-
-**Q7.3【原理·L4·架构】平台要同时接入 Codex、OMP、Pi 等不同编码 Agent，怎么做到“基座镜像与资产镜像分离”以及“调度核心与原生语义解耦”而不陷入“最大公约数抽象陷阱”？**
+**Q10.3【原理·L4·架构】平台要同时接入 Codex、OMP、Pi 等不同编码 Agent，怎么做到“基座镜像与资产镜像分离”以及“调度核心与原生语义解耦”而不陷入“最大公约数抽象陷阱”？**
 
 - **人话版**：**别试图造一个抹平所有 Agent 差异的“万能统一配置模型”，也别把所有 Agent 运行时硬打进一张巨无霸镜像。核心做法是：调度核心只认通用的镜像卷/挂载契约和生命周期原语，各家 Agent 的配置格式、凭据 Quirks 和 Hook 规则全部封死在纯函数化的 `native/` 包里，资产通过独立镜像按需挂进基座。**
 
@@ -135,9 +133,7 @@
   - **加分**：能点出 `init-copy` 与 OCI `image-volume` 各自的适用条件，讲出 `native/*` 禁导 SQLite/HTTP/`client-go` 的纯函数边界和自动化守门测试。
   - **红旗**：鼓吹设计一套“完全抹平所有 Agent 差异的统一抽象层”；把 `image-volume` 说成可读写挂载。
 
----
-
-**Q7.4【开放·L4·架构】回顾整个 Agent Platform，你做过的最难的 3 个技术决策是什么？（按背景 → 备选方案 → 决策判据 → 放弃了什么 → 事后验证来展开）**
+**Q10.4【开放·L4·架构】回顾整个 Agent Platform，你做过的最难的 3 个技术决策是什么？（按背景 → 备选方案 → 决策判据 → 放弃了什么 → 事后验证来展开）**
 
 > 场景白话：这题测的是你的**工程判断力**和**真实主导权**。真正做过系统的人，脑子里装的不是“我用了多牛的技术”，而是“我为了保住 A，忍痛放弃了 B，结果付出了 C 的代价”。
 
@@ -155,7 +151,7 @@
   - **备选方案**：A. 多副本 Control Plane + PostgreSQL + Redis/etcd 分布式锁；B. 单副本 Control Plane + SQLite WAL（纯 Go `modernc.org/sqlite` 无 CGO）+ 进程内细粒度锁 + 严格幂等/CAS 对抗重启。
   - **决策判据**：平台的并发瓶颈在 Worker 容器和 LLM 网关，不在控制面（管理面 QPS 很低，关键是**状态强一致与不乱发重复 K8s 变更**）。多副本引入的租约续期、脑裂和分布式锁超时漂移，会让调度正确性调试成本翻倍。
   - **放弃了什么**：放弃了控制面的无缝多活高可用和水平扩展能力——CP 发版或节点故障时管理面会有秒级中断窗口。
-  - **事后验证**：数据面（LLM Gateway）和运行中的 Worker 完全不受 CP 秒级重启影响；进程内 `lock/wait/tryLock` + `wakeInbox` 让调度竞态变得极易推理和单测覆盖。同时也把“单副本 SQLite 瓶颈”清清楚楚列为未来规模化后的演进边界（Q8.17）。
+  - **事后验证**：数据面（LLM Gateway）和运行中的 Worker 完全不受 CP 秒级重启影响；进程内 `lock/wait/tryLock` + `wakeInbox` 让调度竞态变得极易推理和单测覆盖。同时也把“单副本 SQLite 瓶颈”清清楚楚列为未来规模化后的演进边界（Q11.16）。
 
 - **决策 3：LLM 网关坚持纯 Go 标准库零第三方依赖（包括不引 `client-go` 手写 K8s REST Watch）**
   - **背景**：网关直接面对沙箱侧高并发流量且掌管所有上游 LLM API Key，必须极致轻量、可控、可审计。
@@ -177,9 +173,9 @@
 
 ---
 
-## 7.2 有状态工作区调度与故障恢复（Q7.5–Q7.10）
+## 10.2 有状态工作区调度与故障恢复（Q10.5–Q10.10）
 
-**Q7.5【原理·L4·Go后端】创建工作区时，数据库记录和 K8s Secret/资源横跨两个存储系统，你是怎么设计三层创建幂等和跨存储失败补偿（`cleanupOMPSecret`）的？**
+**Q10.5【原理·L4·Go后端】创建工作区时，数据库记录和 K8s Secret/资源横跨两个存储系统，你是怎么设计三层创建幂等和跨存储失败补偿（`cleanupOMPSecret`）的？**
 
 - **人话版**：**跨 SQLite 和 K8s 创建资源没有分布式事务，正确做法是“先做三层防重闸门确保同一幂等键绝不建两份，再把可能提前落盘的 OMP Secret 放在 `context.WithoutCancel` 里做安全补偿，而且删 Secret 前必须先反查 DB 确认真没落行，绝不误删已成功实例的密钥”。**
 
@@ -221,9 +217,7 @@
   - **加分**：能点出**为什么要先建 Secret（明文不落 DB）**，以及**删 Secret 前先反查 DB**防止误删活实例凭据这个高阶竞态。
   - **红旗**：声称用两阶段提交（2PC）解决 SQLite 和 K8s 一致性；忘了校验同 key 不同参数导致静默返回错配置。
 
----
-
-**Q7.6【原理·L4·平台】工作区的 5 态白名单有限状态机（`creating / running / failed / released / deleting`）是怎么设计的？讲讲那个 `RetryableFailureReasons` 漏配 `ready_timeout` 导致容器永久卡死在 `failed` 的真实事故。**
+**Q10.6【原理·L4·平台】工作区的 5 态白名单有限状态机（`creating / running / failed / released / deleting`）是怎么设计的？讲讲那个 `RetryableFailureReasons` 漏配 `ready_timeout` 导致容器永久卡死在 `failed` 的真实事故。**
 
 - **人话版**：**状态机最怕的不是漏写状态，而是“哪几个状态能互相转”在业务代码和 SQLite 条件更新里各写了一遍——我们真踩过一次坑：SQLite 允许从 `failed` 重试恢复，结果业务层白名单漏写了一个 `ready_timeout` 原因码，导致冷启动稍慢超时的容器一进 `failed` 就永远卡死救不回来。**
 
@@ -259,9 +253,7 @@
   - **加分**：自然复盘 `RetryableFailureReasons` 漏配 `ready_timeout` 导致永久卡死的踩坑经过，并讲清“单一真源 + 穷举单测”的根治手段，以及 SQLite 意图态 vs K8s 现状态的职责分工。
   - **红旗**：把状态机写成“查出来在 Go 里 `if` 一下再 `UPDATE`”却没用 SQL 条件 CAS；答不出为什么不能直接用 K8s Pod 状态替代业务 FSM。
 
----
-
-**Q7.7【原理·L4·云原生】为什么选择单一 Reconciler（60s 补偿且只打标孤儿不自动删），同时还要配实例细粒度引用计数锁（`lock` / `wait(30s)` / `tryLock`）和 `wakeInbox` 定向唤醒？为什么唤醒信号必须放在释放锁之后投递？**
+**Q10.7【原理·L4·云原生】为什么选择单一 Reconciler（60s 补偿且只打标孤儿不自动删），同时还要配实例细粒度引用计数锁（`lock` / `wait(30s)` / `tryLock`）和 `wakeInbox` 定向唤醒？为什么唤醒信号必须放在释放锁之后投递？**
 
 - **人话版**：**60s 全量巡检负责兜底不漏，但用户不可能等 60 秒才看到操作生效；于是用“实例级引用计数锁”把同实例的手动操作和 Reconciler 互斥开，再用 `wakeInbox` 在操作收尾后点名唤醒 Reconciler 立刻接手，而且必须先放锁再发信号，否则 Reconciler 醒早了一头撞在锁上白跑一趟。**
 
@@ -306,9 +298,7 @@
   - **加分**：精准说出 `tryLock` 给 Reconciler 防阻塞、引用计数归零清理 map 防泄漏，以及**为什么必须“先释放锁再投递 `wakeInbox`”**这个精妙并发细节。
   - **红旗**：在锁内直接发唤醒通知导致 `tryLock` 撞墙；让 Reconciler 阻塞等锁拖死整个集群巡检；用 `sync.Map` 存锁对象从不回收。
 
----
-
-**Q7.8【原理·L4·云原生】首次创建（`Provision`）与保留资源恢复（`Resume`）为什么要做严格隔离？为什么在代码层面连“创建 PVC 和身份 Secret”的权限都不给 `Resume`？缺卷直接阻断是不是对用户不够友好？**
+**Q10.8【原理·L4·云原生】首次创建（`Provision`）与保留资源恢复（`Resume`）为什么要做严格隔离？为什么在代码层面连“创建 PVC 和身份 Secret”的权限都不给 `Resume`？缺卷直接阻断是不是对用户不够友好？**
 
 - **人话版**：**休眠再恢复的唯一前提是“把用户原来的代码盘和身份原封不动接回来”，如果因为卷短暂异常或配置漂移，恢复流程“贴心”地自动给你新建了一块空 PVC，用户在旧代码全丢的情况下继续干活，那就是静默数据丢失灾难——宁可报错阻断，绝不偷偷建空盘。**
 
@@ -337,7 +327,7 @@
 
 - **面试官连环追问（2–3 跳）**：
   1. **追问 1**：如果用户在休眠期间，平台升级了基座镜像或者更新了某些无害的环境变量，`Resume` 的 Spec 漂移检查会不会误伤正常升级？
-     - **接法**：不会把整个 PodSpec 当黑盒做全量字节比对。漂移检查区分**不可变身份/存储契约**（PVC 名称/归属标签、关键挂载路径、工作区核心标识）和**受控演进字段**（平台主导的基座镜像升级、经审核的配置版本更新）。前者任何意外变化一律阻断，后者走受控升级门禁（见 Q7.9 `AcceptResidentUpdate`）。
+     - **接法**：不会把整个 PodSpec 当黑盒做全量字节比对。漂移检查区分**不可变身份/存储契约**（PVC 名称/归属标签、关键挂载路径、工作区核心标识）和**受控演进字段**（平台主导的基座镜像升级、经审核的配置版本更新）。前者任何意外变化一律阻断，后者走受控升级门禁（见 Q10.9 `AcceptResidentUpdate`）。
   2. **追问 2**：K8s 里不是还有 `reclaimPolicy: Retain` 吗，有那个还不够保护数据吗？
      - **接法**：`Retain` 保的是底层 PV 不被立刻抹除，但如果控制面傻傻地用原名建了一个新 PVC，它可能绑定到一块**新动态制备出来的空 PV**上，老 PV 孤零零躺在集群里无人问津，用户照样进了空盘！所以应用层的 `Resume` 禁止建卷和底层存储的 `Retain` 是两层互补防线，缺一不可。
 
@@ -346,9 +336,7 @@
   - **加分**：能说出**在代码/接口层面物理剥夺 `Resume` 的建卷与建身份能力**（而不是只靠一个 `if` 注释提醒），并区分 `Retain` 策略与应用层防新建的区别。
   - **红旗**：盲目套用 K8s “声明式幂等 Ensure 一切”教条，认为缺了就补是最佳实践。
 
----
-
-**Q7.9【原理·L4·云原生】休眠算力归零（`Release`）为什么硬规定 `IPC Unregister -> ConditionalRelease CAS -> Scale 0` 这个顺序？彻底销毁（`Purge`）的两阶段归属核验和升级防静默降级（`AcceptResidentUpdate`）又是怎么守住边界的？**
+**Q10.9【原理·L4·云原生】休眠算力归零（`Release`）为什么硬规定 `IPC Unregister -> ConditionalRelease CAS -> Scale 0` 这个顺序？彻底销毁（`Purge`）的两阶段归属核验和升级防静默降级（`AcceptResidentUpdate`）又是怎么守住边界的？**
 
 - **人话版**：**`Release` 必须先改库再缩容，不然刚缩到 0 就被 Reconciler 修回 1；先注销 IPC 再改库，防旧连接在收尾时复活；`Purge` 删资源前先全量 `Get` 验明三重归属标签再 `Delete`，防删错集群里别人的东西；升级校验能力版本只许平级或升、不许静默降级。**
 
@@ -369,7 +357,7 @@
 
 - **换成的方案（源码与机制落点）**：
   1. **`Release` 硬性三步顺序：`IPC Unregister -> ConditionalRelease CAS -> Scale 0`**：
-     - **第 1 步 `IPC Unregister`**：先在 Go-TS 运维通道侧把该实例置为 `tombstone` 并断连（Q7.14），彻底切断后台重连和热轮换，确保不会在休眠过程“诈尸”。
+     - **第 1 步 `IPC Unregister`**：先在 Go-TS 运维通道侧把该实例置为 `tombstone` 并断连（Q10.14），彻底切断后台重连和热轮换，确保不会在休眠过程“诈尸”。
      - **第 2 步 `ConditionalRelease CAS`**：在 SQLite 用白名单 CAS 原子把状态切到 `released`。从这一毫秒起，Reconciler 的期望副本数真源变成 `0`，就算此刻 CP 崩溃重启，Reconciler 醒来也会继续把它收敛到 `0`，绝不会拉回 `1`。
      - **第 3 步 `Scale 0`**：最后才调 K8s API 把 Deployment 副本数设为 `0`。哪怕这一步偶发超时，状态真源已是 `released`，Reconciler 会自动补齐缩容。
   2. **`Purge` 两阶段归属核验 + 瞬态 `deleting` 幂等补尾**：
@@ -390,16 +378,14 @@
   1. **追问 1**：`Purge` 阶段一 `Get` 验证标签通过、阶段二 `Delete` 前，会不会出现 TOCTOU（刚验完标签就被别人删了又重建一个同名非托管资源）？
      - **接法**：K8s 提供了原生并发控制手段——`DeleteOptions.Preconditions.UID`！可以在阶段一 `Get` 拿到对象的精确 `UID` 后，在阶段二 `Delete` 时带上 `Preconditions{UID: &obj.UID}`，这样就算毫秒间被调包成同名新对象，K8s API Server 会直接返回 `409 Conflict` 拒绝误删。
   2. **追问 2**：如果用户 `Release` 之后立刻又点 `Resume`，但刚才 `Scale 0` 的 Pod 还没完全 Terminating 完，会不会撞车？
-     - **接法**：首先，同实例的 `Release` 和 `Resume` 受实例级细粒度锁串行保护，不会并发交错；其次，由于 PVC 是 `RWO` 且 Deployment 强制 `Recreate`（见 Q7.10），就算旧 Pod 还在 Terminating，K8s 也会等旧 Pod 彻底释放挂载点再起新 Pod，不会出现双 Pod 争抢同一块盘。
+     - **接法**：首先，同实例的 `Release` 和 `Resume` 受实例级细粒度锁串行保护，不会并发交错；其次，由于 PVC 是 `RWO` 且 Deployment 强制 `Recreate`（见 Q10.10），就算旧 Pod 还在 Terminating，K8s 也会等旧 Pod 彻底释放挂载点再起新 Pod，不会出现双 Pod 争抢同一块盘。
 
 - **及格线 / 加分 / 红旗**：
   - **及格线**：说对 `Release` 先改 DB 状态再缩容（防 Reconciler 拉活），知道 `Purge` 要验归属标签且转 `deleting` 态防半途中断。
   - **加分**：能解释为什么要先 `IPC Unregister`、讲出 `Purge` 三重标签（`managed-by`/`container-id`/`worker`）与 `Preconditions.UID` 防 TOCTOU，以及 `AcceptResidentUpdate` 防静默降级。
   - **红旗**：先 `Scale 0` 再改 DB；`Purge` 直接按名字 `Delete` 还不处理中途崩溃残留。
 
----
-
-**Q7.10【原理·L3·云原生】几个看似“反直觉”的 K8s 工程细节：为什么主容器名刻意保留历史 `"codex"`、Deployment 强制用 `Recreate` 而非默认的 `RollingUpdate`，以及 `Restart` 为什么不走状态机而是写 RFC3339Nano 时间戳（同值 `+1ns`）触发滚动？**
+**Q10.10【原理·L3·云原生】几个看似“反直觉”的 K8s 工程细节：为什么主容器名刻意保留历史 `"codex"`、Deployment 强制用 `Recreate` 而非默认的 `RollingUpdate`，以及 `Restart` 为什么不走状态机而是写 RFC3339Nano 时间戳（同值 `+1ns`）触发滚动？**
 
 - **人话版**：**这三条都是吃过 K8s 真实脾气后留下的务实约定：改容器名会破坏存量 Pod/监控/日志脚本的向后兼容；挂了多块 RWO 持久卷的 Deployment 用 `RollingUpdate` 会直接死锁 Pending；而纯重启不想污染业务状态机，用 `RFC3339Nano` 注解加 `+1ns` 兜底就能在同纳秒连点下也稳稳触发重建。**
 
@@ -440,9 +426,9 @@
 
 ---
 
-## 7.3 多 Agent 配置分发与无感热更新（Q7.11–Q7.14）
+## 10.3 多 Agent 配置分发与无感热更新（Q10.11–Q10.14）
 
-**Q7.11【原理·L4·Go后端】给多个常驻工作区同步 Skills / MCP 等配置时没有分布式事务，你是怎么同时做到“HTTP 接口即时响应 + 单实例严格有序 + 中途崩溃绝不盲目重放”的？**
+**Q10.11【原理·L4·Go后端】给多个常驻工作区同步 Skills / MCP 等配置时没有分布式事务，你是怎么同时做到“HTTP 接口即时响应 + 单实例严格有序 + 中途崩溃绝不盲目重放”的？**
 
 - **人话版**：**先把用户确认的那份预览快照算成 SHA-256 摘要防“看的是 A、发出去变成 B”；落库时用 `WaitLock` 串行 + 双版本乐观 CAS 记下 `accepted`，随后通过 `handedOff = true` 把释放锁的责任移交给后台 goroutine 异步下发，HTTP 接口立刻返回不卡顿；真正下发前标 `dispatched`，一旦断连、超时或控制面重启统一收口成 `unknown`，绝不瞎猜重试把非幂等操作打两遍。**
 
@@ -491,9 +477,7 @@
   - **加分**：精准讲出 **`handedOff = true` 锁移交模式**如何优雅解决“接口快返回 + 单实例串行”、预览 SHA-256 防漂移、以及 `accepted/dispatched/unknown` 状态语义。
   - **红旗**：在 HTTP 返回前就把锁放了导致后台协程并发乱序写配置；说“加个 MQ 重试就能保证分布式一致”。
 
----
-
-**Q7.12【原理·L4·安全】敏感凭据零落盘你是怎么做到的？拆解一下 OMP YAML 的 `*yaml.Node` AST 脱敏（含 OMP 18.12.6 quirk）以及 MCP 敏感原生配置在 `/run/platform-mcp` 内存盘重建的双方案。**
+**Q10.12【原理·L4·安全】敏感凭据零落盘你是怎么做到的？拆解一下 OMP YAML 的 `*yaml.Node` AST 脱敏（含 OMP 18.12.6 quirk）以及 MCP 敏感原生配置在 `/run/platform-mcp` 内存盘重建的双方案。**
 
 - **人话版**：**核心原则是“数据库和持久化磁盘上永远只存脱敏骨架，明文 API Key 要么走 K8s Secret 投影卷、要么只在 tmpfs 内存盘里临时重建，容器一停或磁盘被拷走也拿不到明文”。为了不把用户手写的 YAML 注释和未知字段搞丢，我们不用常规结构体反序列化，直接用 `yaml.v3` 操作 AST 节点做精准脱敏。**
 
@@ -517,7 +501,7 @@
      - **无 `subPath` 目录投影挂载**：`<id>-omp-models` 通过 `projected` 卷整目录挂载到 **`/etc/omp-config`**，不使用 `subPath`，让 kubelet 自动原子更新 symlink，实现凭据变更无需重建 Pod。
   2. **MCP 敏感原生配置：内存盘 `/run/platform-mcp` 动态重建**：
      - 在 Pod Spec 里专门声明一块内存卷 **`emptyDir: { medium: Memory }`** 挂载到 **`/run/platform-mcp`**（底层为 Linux `tmpfs`，纯内存零落盘）。
-     - 敏感 MCP 配置通过受控通道下发后，由 Worker 运行时在 `/run/platform-mcp` 中重建供受控代理读取，Pod 终止即刻随内存蒸发；同时在交互态 Bubblewrap 沙箱里配合 `tmpfs` 遮盖，确保普通用户/Agent 子进程无法直接窥探宿主机或敏感挂载点（Q7.19）。
+     - 敏感 MCP 配置通过受控通道下发后，由 Worker 运行时在 `/run/platform-mcp` 中重建供受控代理读取，Pod 终止即刻随内存蒸发；同时在交互态 Bubblewrap 沙箱里配合 `tmpfs` 遮盖，确保普通用户/Agent 子进程无法直接窥探宿主机或敏感挂载点（Q10.19）。
 
 - **优势与诚实局限**：
   - **优势**：SQLite 数据库备份、工作区 PVC 快照被拷走都绝对零明文凭据；用户 YAML 注释和未来新版本未知字段无损保留；Secret 更新免重启生效。
@@ -537,9 +521,7 @@
   - **加分**：能讲出 YAML 重复键和凭据位 Alias 的安全绕过原理、哨兵回填逻辑、以及 `tmpfs` 算进容器内存配额和 kubelet 投影延迟等诚实边界。
   - **红旗**：用正则替换 YAML 里的 `apiKey`（极易被缩进/多行/注释/Alias 绕过）；在 K8s 里既宣称热更新又用了 `subPath`。
 
----
-
-**Q7.13【原理·L3·安全】为什么一定要把“插件安装生命周期”和“Codex Hook 执行信任”彻底解耦？基于源码哈希 `currentHash` 的审阅机制是怎么防 TOCTOU 投毒的？**
+**Q10.13【原理·L3·安全】为什么一定要把“插件安装生命周期”和“Codex Hook 执行信任”彻底解耦？基于源码哈希 `currentHash` 的审阅机制是怎么防 TOCTOU 投毒的？**
 
 - **人话版**：**装一个插件不等于同意它在你容器里偷偷执行任意 Hook 脚本——我们把“下载安装”和“批准执行 Hook”拆成两步，而且批准时必须锁死你刚看过的源码 SHA-256 哈希；只要你在点确认那一秒之间，磁盘上的 Hook 脚本被人改了一个字节，信任请求直接报 `native-hook-review-stale` 拒掉。**
 
@@ -570,7 +552,7 @@
 
 - **面试官连环追问（2–3 跳）**：
   1. **追问 1**：你校验了提交 Trust 那一刻的哈希，那如果用户点完 Trust 之后、**真正执行 Hook 之前**，工作区里的某个进程又把那个 Hook 文件改了呢？
-     - **接法**：好问题，这就是第二段 TOCTOU！所以信任记录里存的不只是 `key -> true`，而是 **`key -> trustedHash`**（或者只允许从受控只读/已验证摘要执行）。下次触发或同步加载配置时，只要磁盘文件当前哈希和 `trustedHash` 对不上，就视同失效不予信任；同时配合底层 `openat2` / `os.OpenRoot` 防路径符号链接掉包（Q7.19）。
+     - **接法**：好问题，这就是第二段 TOCTOU！所以信任记录里存的不只是 `key -> true`，而是 **`key -> trustedHash`**（或者只允许从受控只读/已验证摘要执行）。下次触发或同步加载配置时，只要磁盘文件当前哈希和 `trustedHash` 对不上，就视同失效不予信任；同时配合底层 `openat2` / `os.OpenRoot` 防路径符号链接掉包（Q10.19）。
   2. **追问 2**：普通开发用户每次装插件都要点 Review 看源码会不会嫌烦？
      - **接法**：只对带**可执行 Hook** 的插件才强制走审阅流；纯声明式 Prompt/文档类 Skill 不触发代码执行，无需审阅阻断，把摩擦精确限制在真正有代码执行风险的边界上。
 
@@ -579,9 +561,7 @@
   - **加分**：清晰定义 TOCTOU 场景、说出 `native-hook-review-stale` 报错与重审闭环，并能顺畅接住“信任后执行前再次被篡改”的第二跳追问。
   - **红旗**：认为按插件名或版本号加白名单就足够安全；没考虑运行期文件再次被改的窗口。
 
----
-
-**Q7.14【原理·L4·Go后端】Control Plane（Go）和 Worker 侧 `ops-runtime`（TS）之间的 TCP `:4600` NDJSON 运维通道，是怎么保证连接不串台、不撕裂半帧、密钥热轮换不断流，以及销毁时旧连接绝不“复活”的？**
+**Q10.14【原理·L4·Go后端】Control Plane（Go）和 Worker 侧 `ops-runtime`（TS）之间的 TCP `:4600` NDJSON 运维通道，是怎么保证连接不串台、不撕裂半帧、密钥热轮换不断流，以及销毁时旧连接绝不“复活”的？**
 
 - **人话版**：**长连接最怕四个幽灵：旧连接断了把新连接误杀、写到一半超时留下半截 JSON 污染整条流、换密钥瞬间全线断流、以及实例都销毁了后台重连协程还在偷偷连回来。我们用连接代际号 `gen` 隔离新旧链，用 `context.AfterFunc` 超时直接掐断连接清半帧，用目录投影卷 + `TokenSource.Watch` 先建新链再切旧链（make-before-break），注销时打 `tombstone` 墓碑彻底封死复活路径。**
 
@@ -628,9 +608,9 @@
 
 ---
 
-## 7.4 高密沙箱架构与零信任进程桥接（Q7.15–Q7.20）
+## 10.4 高密沙箱架构与零信任进程桥接（Q10.15–Q10.20）
 
-**Q7.15【原理·L4·云原生】把每个 Worker 内置的会话服务收敛为“单中心代理 Central Paseo + Go `worker-bridge` + K8s OCI Image Volume”，基座镜像从 950 MiB 砍到 171 MiB、单实例内存从 560 MiB 压到 42–102 MiB、启动耗时降 54%，这三笔账具体是怎么一笔一笔打出来的？**
+**Q10.15【原理·L4·云原生】把每个 Worker 内置的会话服务收敛为“单中心代理 Central Paseo + Go `worker-bridge` + K8s OCI Image Volume”，基座镜像从 950 MiB 砍到 171 MiB、单实例内存从 560 MiB 压到 42–102 MiB、启动耗时降 54%，这三笔账具体是怎么一笔一笔打出来的？**
 
 - **人话版**：**早期单实例之所以吃 560 MiB 内存、镜像近 1 GiB，是因为我们把两块大肥肉按实例数复制了 N 份：每容器一个常驻 Node/TS 会话服务 + 每容器塞全套静态 Agent 运行时。我们把会话控制收成单中心 Central Paseo，Worker 里只留十几 MB 的 Go `worker-bridge`；再把重的 OMP 资产切到 K8s OCI Image Volume 只读零拷贝共享，内存、镜像、启动耗时三项指标立刻断崖式下降。**
 
@@ -657,7 +637,7 @@
   - **优势**：单节点可承载的常驻工作区密度直接翻了 **5–10 倍**；会话逻辑升级只需升级 Central Paseo 无需逐个重建工作区；冷启动大幅提速。
   - **诚实局限**：
     - **单点与集中面风险**：Central Paseo 成了多工作区共享的中心组件，它的内存泄露或异常重启会同时影响多个活跃交互会话（虽然工作区本身数据与运行中独立任务仍在，但会话桥接会重连），因此对中心代理的隔离监控与自愈要求更高；
-    - **协议复杂度上升**：本地进程调用变成了跨网络进程桥接，必须配套落地双 CA mTLS（Q7.16）、准入防惊群（Q7.17）、WebSocket 背压（Q7.18）和孤儿进程回收（Q7.20）。
+    - **协议复杂度上升**：本地进程调用变成了跨网络进程桥接，必须配套落地双 CA mTLS（Q10.16）、准入防惊群（Q10.17）、WebSocket 背压（Q10.18）和孤儿进程回收（Q10.20）。
 
 - **实测成效（RKE2 集群实测口径）**：
   - 基座镜像体积：**`950 MiB -> 171 MiB`**（降幅 **82%**）；
@@ -668,16 +648,14 @@
   1. **追问 1**：为什么单实例内存是一个区间 **`42–102 MiB`** 而不是一个固定数？多出来的 60 MiB 花在哪了？
      - **接法**：因为不同状态和负载下常驻进程集不同——纯空载只跑 Go `worker-bridge` 和轻量运维探针时在 **42 MiB** 左右；当挂了 TS `ops-runtime` 活跃处理配置/MCP、或刚执行完工具调用留有页面缓存与运行态元数据缓冲时，会落在 **80–102 MiB** 左右，但远低于老架构下每个实例光空载就 560 MiB 的基线。
   2. **追问 2**：Central Paseo 变成单中心之后，如果集群里同时有 100 个 Worker 在狂吐编译日志，Central Paseo 会不会成为新的带宽和内存瓶颈？
-     - **接法**：会的，这也是我们专门给 `worker-bridge` 做 **Credit-based 背压和 Stdout/Stderr 同步背压**（Q7.18）的直接原因——只要中心侧消费慢了，背压会沿 WebSocket 一直传导到 Worker 子进程的 stdout 管道，天然限速而不撑爆 Central Paseo 内存；长远看若超大规模，Central Paseo 也可以按 `containerID` 一致性哈希做无状态/分片水平扩展。
+     - **接法**：会的，这也是我们专门给 `worker-bridge` 做 **Credit-based 背压和 Stdout/Stderr 同步背压**（Q10.18）的直接原因——只要中心侧消费慢了，背压会沿 WebSocket 一直传导到 Worker 子进程的 stdout 管道，天然限速而不撑爆 Central Paseo 内存；长远看若超大规模，Central Paseo 也可以按 `containerID` 一致性哈希做无状态/分片水平扩展。
 
 - **及格线 / 加分 / 红旗**：
   - **及格线**：讲清“中心会话代理 + 轻量 Go 桥接 + OCI 镜像卷”三板斧以及带来的镜像/内存/启动收益。
   - **加分**：能诚实指出中心化带来的新风险（Central Paseo 变成集中故障面与流量汇聚点）并顺势串起背压流控与 mTLS 安全桥接。
   - **红旗**：把 `42–102 MiB` 吹成“包含大模型本地推理的内存”；解释不清 OCI Image Volume 为什么能省启动时间（本质是消除了拷贝 I/O 和共享底层页缓存）。
 
----
-
-**Q7.16【原理·L4·安全】`worker-bridge` 对外只暴露一个端口（`:4601`），却同时服务 Central Paseo、Control Plane 自主任务流和自身 Worker 身份，你是怎么用“双 CA + TLS 1.3 mTLS + SPIFFE URI SAN + HTTP 路由硬隔离”防跨 CA 身份冒充和越权调用的？**
+**Q10.16【原理·L4·安全】`worker-bridge` 对外只暴露一个端口（`:4601`），却同时服务 Central Paseo、Control Plane 自主任务流和自身 Worker 身份，你是怎么用“双 CA + TLS 1.3 mTLS + SPIFFE URI SAN + HTTP 路由硬隔离”防跨 CA 身份冒充和越权调用的？**
 
 - **人话版**：**如果把两套 CA 塞进同一个 Go `tls.Config.ClientCAs` 里做 mTLS，只要拿到其中一套 CA 签的证书，理论上就能伪造另一套 CA 的 SPIFFE URI 冒充高权限角色！我们的解法是强制 TLS 1.3 mTLS，并在 `VerifyConnection` 回调里先看证书的 SPIFFE URI SAN 声称自己是谁，再强制只用对应的那一个单一 Root CA Pool 重新验链，验过身份再在 HTTP 层用 `bridgeRoleHandler` 按角色硬锁路由。**
 
@@ -695,7 +673,7 @@
     - **隐蔽的高危漏洞（跨 CA 身份冒充 / Confused Deputy）**：Go 标准库 `crypto/tls` 默认只要客户端证书能被 `ClientCAs` 池里的**任意一个** CA 验通过，握手就放行！假设 CA-A 负责签 `central`，CA-B 负责签 `run-control-plane`；如果两家根证书混在同一个 `ClientCAs` 池里，一旦 CA-A 被攻破（或被误配），攻击者完全可以用 CA-A 签一张 URI SAN 写成 `run-control-plane` 的假证书，照样骗过默认 `ClientCAs` 校验拿到控制面权限！
 
 - **换成的方案（源码与机制落点）**：
-  1. **强基线**：`worker-bridge` 单端口强制 **TLS 1.3 + `RequireAndVerifyClientCert`**，服务端证书绑定精确的 `worker/<podUID>` SPIFFE URI SAN，杜绝 Pod 重建后的身份串台（结合冷路径准入校验 `PodUID`，见 Q7.17）。
+  1. **强基线**：`worker-bridge` 单端口强制 **TLS 1.3 + `RequireAndVerifyClientCert`**，服务端证书绑定精确的 `worker/<podUID>` SPIFFE URI SAN，杜绝 Pod 重建后的身份串台（结合冷路径准入校验 `PodUID`，见 Q10.17）。
   2. **双 CA 分域 + `VerifyConnection` 单 Root Pool 重验（封堵跨 CA 冒充）**：
      - 拆出两套独立根 CA，严格限定每套 CA 只被允许背书特定前缀的 SPIFFE URI SAN 角色。
      - 在 Go `tls.Config` 的 **`VerifyConnection(cs tls.ConnectionState) error`** 钩子中，取出客户端叶子证书，解析并严格校验其 **SPIFFE URI SAN**（必须唯一且命中白名单角色 `central` 或 `run-control-plane`）；
@@ -722,9 +700,7 @@
   - **加分**：一眼点破**混池 `ClientCAs` 导致的跨 CA 身份冒充漏洞**，讲清 `VerifyConnection` 单 Root Pool 重验、`len(uris) == 1` 防多 SAN 歧义，以及 `worker/<podUID>` 绑定 PodUID 防重建串台。
   - **红旗**：把两套 CA 放进一个 `ClientCAs` 就以为实现了双 CA 隔离；只靠 Pod IP 或 HTTP Header（`X-Role`）判断调用方身份。
 
----
-
-**Q7.17【原理·L4·Go后端】冷路径准入为什么不用 Go 官方的 `golang.org/x/sync/singleflight`，反而要自研 `bridgeAdmissionFlights`？独立 clientset 限流、waiters 计数联动取消和“绝不缓存已完成证据”是怎么演进出来的？**
+**Q10.17【原理·L4·Go后端】冷路径准入为什么不用 Go 官方的 `golang.org/x/sync/singleflight`，反而要自研 `bridgeAdmissionFlights`？独立 clientset 限流、waiters 计数联动取消和“绝不缓存已完成证据”是怎么演进出来的？**
 
 - **人话版**：**标准 `singleflight` 有三个在安全准入里致命的毛病：一是第一个人取消请求不会连带取消共享探测（或一取消把所有后来者全掀翻），二是它只管合并请求不管怎么限流保护 K8s API，三是一不小心就容易把“上一次查到这个 Pod 合法”缓存成旧证据。我们自研 `bridgeAdmissionFlights`，用 `waiters` 引用计数联动取消、配独立限流 clientset、且探测一结束立刻从 map 删除绝不缓存历史证据。**
 
@@ -768,9 +744,7 @@
   - **加分**：精准指出 `x/sync/singleflight` 在多调用方 `context.Cancel` 下的两难缺陷，讲透 `waiters` 引用计数归零才 cancel、锁内删表防搭上死车、以及独立 clientset（QPS 10/Burst 30）隔离配额。
   - **红旗**：张口就说“加个 1 分钟本地缓存扛并发”；没理解 `singleflight` 为什么会因为第一个请求取消导致连坐或协程空跑。
 
----
-
-**Q7.18【原理·L4·Go后端】`worker-bridge` 和 Central Paseo 之间为什么不直接用现成 JSON-RPC over WebSocket，而要自研背压流控协议 `ap-worker-bridge.v2`？拆解两段握手、Credit-based Stdin、独立 `TERMINATE` 通道和 Stdout/Stderr 交替防饥饿与 5s 排空。**
+**Q10.18【原理·L4·Go后端】`worker-bridge` 和 Central Paseo 之间为什么不直接用现成 JSON-RPC over WebSocket，而要自研背压流控协议 `ap-worker-bridge.v2`？拆解两段握手、Credit-based Stdin、独立 `TERMINATE` 通道和 Stdout/Stderr 交替防饥饿与 5s 排空。**
 
 - **人话版**：**编码 Agent 跑编译或测试时，随时能在一秒内狂吐几十 MB 日志，或者卡死不读标准输入。如果不做端到端背压，要么内存被日志撑 OOM，要么 `STDIN` 管道塞满把 `TERMINATE` 强杀信号一起堵死！`ap-worker-bridge.v2` 用两段握手防双写、单字节二进制 tag 零 JSON 编码开销、32 KiB 信用额度（Credit）做 Stdin 零堆分配流控、给 `TERMINATE` 开绿色通道永不阻塞、Stdout/Stderr 交替读防单边饿死，并在进程退出后留 5s 把最后几行报错完整排空。**
 
@@ -811,16 +785,14 @@
   1. **追问 1**：既然底层是 TCP，TCP 自己不就有滑动窗口背压吗，干嘛还要在 WebSocket 应用层自己写 Credit-based Stdin？
      - **接法**：因为这条 WebSocket 是**多路复用**的！同一条 TCP 连接上同时跑着 `STDIN` 数据帧、`TERMINATE` 控制帧和心跳帧。如果靠拉满 TCP 接收窗口来做 Stdin 背压，结果就是**整条 TCP 连接被堵死，连 `TERMINATE` 控制帧和心跳帧一起卡在内核接收缓冲区里进不来**！应用层 Credit-based 流控精确只压制 `STDIN` 这一路逻辑流，同时让控制帧和双向回传畅通无阻（跟 HTTP/2 Stream-level Flow Control 是完全相同的第一性原理）。
   2. **追问 2**：子进程退出后的 5s 排空窗口里，如果子进程 fork 了一个后台孙子进程继承了 stdout fd 一直不关，5s 排空会不会白等 5 秒？
-     - **接法**：两重兜底：第一，常规主进程结束但孙子进程占着 fd 时，5s 超时上限兜底绝不无限卡死；第二，我们在强杀或任务结束时会通过 **Subreaper + 进程组精准回收（Q7.20）**把整棵进程树杀干净，孙子进程全死、所有写端 fd 立刻关闭，读端马上收到 EOF，正常毫秒级排空结束，根本不用等满 5 秒。
+     - **接法**：两重兜底：第一，常规主进程结束但孙子进程占着 fd 时，5s 超时上限兜底绝不无限卡死；第二，我们在强杀或任务结束时会通过 **Subreaper + 进程组精准回收（Q10.20）**把整棵进程树杀干净，孙子进程全死、所有写端 fd 立刻关闭，读端马上收到 EOF，正常毫秒级排空结束，根本不用等满 5 秒。
 
 - **及格线 / 加分 / 红旗**：
   - **及格线**：讲出为什么要给 `TERMINATE` 开独立通道防被满 stdin 堵死，以及 Credit 流控防内存打爆。
   - **加分**：一眼答出**“单条多路复用 TCP 上不能用 TCP 窗口做单流背压，否则控制帧一起堵死”**（类比 HTTP/2 流级流控），讲出 32 KiB 固定缓冲零堆分配、Stdout/Stderr 交替防饥饿与 5s 排空。
   - **红旗**：回答“靠 TCP 自带流量控制就够了”；在进程 `Wait()` 完直接 `ws.Close()` 导致丢尾部日志。
 
----
-
-**Q7.19【原理·L4·安全】容器里怎么再套一层三层 Bubblewrap 隔离？复盘一下你在 K8s 容器内嵌 userns 踩到的 `Failed to make / slave` 大坑，以及为什么文件操作还要叠加 `openat2(RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS)` 和 `os.OpenRoot` + `/proc/self/fd/<fd>`？**
+**Q10.19【原理·L4·安全】容器里怎么再套一层三层 Bubblewrap 隔离？复盘一下你在 K8s 容器内嵌 userns 踩到的 `Failed to make / slave` 大坑，以及为什么文件操作还要叠加 `openat2(RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS)` 和 `os.OpenRoot` + `/proc/self/fd/<fd>`？**
 
 - **人话版**：**容器隔离只防 Worker 越界到宿主机，防不住 Worker 里的 Agent 子进程偷看自己容器里的凭据挂载点或跨出工作目录。我们在容器里再套三层 Bubblewrap 隔离；K8s 下跑嵌套 userns 踩过 `Failed to make / slave` 挂载传播和 masked `/proc` 大坑，靠 `hostUsers: false` + `procMount: Unmasked` 解决；同时所有敏感路径操作全部抛弃字符串拼接，用 `openat2` 和 Go 1.24+ `os.OpenRoot` + `/proc/self/fd/<fd>` 钉死文件描述符，彻底封死符号链接穿越和 TOCTOU 调包。**
 
@@ -842,14 +814,14 @@
   2. **按场景分级的三层 Bubblewrap 隔离**：
      - **第 1 层（交互态工作区）**：`--dev-bind / /` 保留完整开发工具链体验，但对容器内的凭据目录/控制面敏感路径**覆盖挂载空 `tmpfs`** 做黑洞遮盖，交互 Agent 进程睁眼完全看不见任何平台密钥。
      - **第 2 层（自定义自主 Run）**：只读最小 rootfs，严格收窄可写边界到工作区目录，不暴露宿主机工具和无关系统状态。
-     - **第 3 层（工具沙箱池，`ro`/`rw` 读写分离）**：加上 **`--unshare-net --unshare-ipc --disable-userns`**（彻底断网、断 System V/POSIX IPC、禁止子进程再嵌套 userns 扩大内核攻击面），且**完全不挂载任何模型配置**；同时区分只读检索池（工作区只读挂载）和写入修改池（受控可写），防一个代码搜索工具把源码改坏或把代码外传（详 Q8.5）。
+     - **第 3 层（工具沙箱池，`ro`/`rw` 读写分离）**：加上 **`--unshare-net --unshare-ipc --disable-userns`**（彻底断网、断 System V/POSIX IPC、禁止子进程再嵌套 userns 扩大内核攻击面），且**完全不挂载任何模型配置**；同时区分只读检索池（工作区只读挂载）和写入修改池（受控可写），防一个代码搜索工具把源码改坏或把代码外传（详 Q11.5）。
   3. **内核级防穿越与防 TOCTOU（`openat2` + `os.OpenRoot` + `/proc/self/fd/<fd>`）**：
      - 对关键文件访问放弃路径字符串校验，直接在 Linux 内核态执行 **`unix.Openat2`** 并启用 **`RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`** 标志——只要路径解析过程中试图跳出基准目录 fd 或碰到任何符号链接，内核当场原子拒绝，零 TOCTOU 窗口。
      - 在 Go 侧结合 Go 1.24+ 原生 **`os.OpenRoot`** 锁死根目录能力句柄，需要把已验证的文件交给外部操作/子进程时，通过已打开的安全文件描述符 **`/proc/self/fd/<fd>`** 传递，彻底杜绝二次按路径打开被调包。
 
 - **优势与诚实局限**：
   - **优势**：无需给容器开 `privileged: true` 就能在 K8s Pod 里跑三层细粒度 Bubblewrap 沙箱；凭据遮盖 + 断网工具池 + 内核 `openat2` 形成了完整纵深防线。
-  - **诚实局限**：`hostUsers: false` 依赖较新的 Linux 内核与 K8s/RKE2 版本（及底层文件系统支持 idmapped mounts）；且如 Q7.1 坦白，Bubblewrap 依然共享宿主机 Linux 内核，防不了内核提权 0-day，面对不可信公有云敌对租户仍需下沉到 MicroVM/Kata 层。
+  - **诚实局限**：`hostUsers: false` 依赖较新的 Linux 内核与 K8s/RKE2 版本（及底层文件系统支持 idmapped mounts）；且如 Q10.1 坦白，Bubblewrap 依然共享宿主机 Linux 内核，防不了内核提权 0-day，面对不可信公有云敌对租户仍需下沉到 MicroVM/Kata 层。
 
 - **实测成效**：
   - 在 RKE2 集群上稳定跑通全部三层 Bubblewrap 隔离（零 `privileged` 权限）；安全红队自测包括符号链接穿越、并发目录换链 TOCTOU、尝试从交互终端读取 `/etc/omp-config` 和 `/run/platform-mcp`、以及工具池发起外联网络请求，100% 被内核与沙箱硬拦截。
@@ -865,9 +837,7 @@
   - **加分**：一针见血讲出 K8s masked `/proc` 导致嵌套 `bwrap` 报 `Failed to make / slave` 的内核根因、`hostUsers: false` + `procMount: Unmasked` 解法、三层隔离差异，以及 `RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS` 与 `/proc/self/fd/<fd>`。
   - **红旗**：为了跑 `bwrap` 直接给 Pod 开了 `privileged: true`；以为 `filepath.Clean` 能防符号链接穿越。
 
----
-
-**Q7.20【原理·L5·Go后端】编码 Agent 经常自己 `setsid` 或 `nohup ... &` 拉起脱离后台进程（比如 dev server、编译守护进程）。你是怎么做到“500 轮强杀压测回收 P50 1.43 ms、且僵尸进程、孤儿进程和文件句柄全部零泄漏”的？讲透 `PR_SET_CHILD_SUBREAPER` + `Waitid(WEXITED|WNOWAIT)` + `pgreap.mu` 防 PGID 复用误杀。**
+**Q10.20【原理·L5·Go后端】编码 Agent 经常自己 `setsid` 或 `nohup ... &` 拉起脱离后台进程（比如 dev server、编译守护进程）。你是怎么做到“500 轮强杀压测回收 P50 1.43 ms、且僵尸进程、孤儿进程和文件句柄全部零泄漏”的？讲透 `PR_SET_CHILD_SUBREAPER` + `Waitid(WEXITED|WNOWAIT)` + `pgreap.mu` 防 PGID 复用误杀。**
 
 - **人话版**：**常规 `cmd.Process.Kill()` 只杀直接子进程，孙子进程和 `setsid` 脱离的后台进程全会逃逸成孤儿挂给 PID 1；就算你给进程组 `kill(-pgid, SIGKILL)`，一旦主进程先被 `Wait()` 回收了，操作系统立马可以把这个 `pgid` 复用给另一个新启动的健康任务，紧接着的补刀就会误杀无辜！我们用 `PR_SET_CHILD_SUBREAPER` 把逃逸孙子全收归自己名下，用 `Waitid(WEXITED|WNOWAIT)` 盯住主进程退出但**故意先不摘除它的僵尸项以霸占住 PGID 编号不被内核复用**，清干净整组进程并走 `pgreap.mu` 隔离新进程启动，最后才真正 `Wait` 回收释放 PGID。**
 

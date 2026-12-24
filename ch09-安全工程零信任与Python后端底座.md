@@ -1,4 +1,4 @@
-# ch05 · 安全工程、零信任与 Python 后端底座
+# ch09 · 安全工程、零信任协议与 Python 后端底座
 
 > 覆盖：TLS 1.3 与双 CA 单端口 mTLS、SPIFFE/SPIRE 身份模型、HMAC-SHA256 防篡改/抗重放与常量时间比较、无状态 HMAC Cookie Session 滑动/绝对过期、稳态 CSRF、能力级 RBAC 与 Fail-Closed 默认受保护路由、Python GIL / `asyncio` / ASGI 与纯 ASGI 中间件淘汰 `BaseHTTPMiddleware`、分级背压异步日志与安全归档、YAML AST 级脱敏、单遍扫描防 SSTI/二次插值、Hook 供应链 TOCTOU 防护、单向控制协议与安全可用性边界。
 >
@@ -22,9 +22,11 @@
 
 ---
 
-## 5.1 八股题（Q5.1–Q5.7）
+---
 
-**Q5.1【八股·L2·安全】TLS 1.3 相比 TLS 1.2 做了哪些核心握手优化？mTLS 双向认证的完整流程是什么？**
+## 9.1 八股基础：TLS 1.3 mTLS、SPIFFE、HMAC 与 ASGI（Q9.1–Q9.7）
+
+**Q9.1【八股·L2·安全】TLS 1.3 相比 TLS 1.2 做了哪些核心握手优化？mTLS 双向认证的完整流程是什么？**
 
 - **人话版**：TLS 1.3 把标准完整握手从 2-RTT 压成 1-RTT，彻底砍掉了不具备前向安全的静态 RSA 密钥交换和弱加密套件，并把服务端证书也加密传输。mTLS 则是在这套握手之上，由服务端追加 `CertificateRequest`，要求客户端交出自己的证书并用私钥对握手摘要签名，完成双向身份绑定。
 - **主线（照这条线讲）**：
@@ -34,16 +36,14 @@
   4. **mTLS 双向认证闭环**：服务端在 `EncryptedExtensions` 之后、发送自身 `Certificate` 之前，额外下发 `CertificateRequest`（声明支持的签名算法与可选 CA 提示）。客户端验证完服务端证书后，依次发送自己的 `Certificate`（叶子证书 + 中间链）、`CertificateVerify`（用客户端私钥对截至当前全部握手消息的 Transcript Hash 做数字签名，证明自己真的握有该证书对应私钥，而非偷了一张公钥证书）和 `Finished`。服务端验链 + 验签名通过，连接才进入业务层。
 - **补充弹药（追问再掏）**：
   - **为什么 `CertificateVerify` 签的是整个握手转录哈希（Transcript Hash）？** 如果只签一个随机数，中间人可能篡改前置协商参数（如降级签名算法或扩展）；签完整握手消息哈希能同时证明“持有私钥”且“双方看到的握手全过程零篡改”。
-  - **项目真实锚点**：在 `Agent Platform` 的零信任进程桥接层（`worker-bridge`）中，单端口直接锁定 `MinVersion: tls.VersionTLS13` + 强制 mTLS，不留 TLS 1.2 兼容退路；并且不止步于标准 mTLS 验链，还在 `VerifyConnection` 钩子里把证书的 SPIFFE URI SAN 绑定到对应的单一 CA Root Pool，杜绝多 CA 混用时的跨 CA 冒充（详见 Q5.8）。
+  - **项目真实锚点**：在 `Agent Platform` 的零信任进程桥接层（`worker-bridge`）中，单端口直接锁定 `MinVersion: tls.VersionTLS13` + 强制 mTLS，不留 TLS 1.2 兼容退路；并且不止步于标准 mTLS 验链，还在 `VerifyConnection` 钩子里把证书的 SPIFFE URI SAN 绑定到对应的单一 CA Root Pool，杜绝多 CA 混用时的跨 CA 冒充（详见 Q9.8）。
   - **Go 客户端/服务端配置细节**：服务端开 mTLS 必须设置 `ClientAuth: tls.RequireAndVerifyClientCert`（如果只设 `VerifyClientCertIfGiven`，客户端不传证书也能裸连进来，变成隐形 Fail-Open）。
 - **及格线 / 加分 / 红旗**：
   - 及格线：说清 2-RTT 到 1-RTT 的原因（`ClientHello` 预带 `key_share`）、强制 PFS、以及 mTLS 里的 `CertificateRequest` + `CertificateVerify`。
   - 加分：点出 `CertificateVerify` 签的是 Transcript Hash、0-RTT 不可用于非幂等写接口，以及 `RequireAndVerifyClientCert` 与 `VerifyClientCertIfGiven` 的安全差异。
   - 红旗：把 TLS 1.3 说成“0-RTT 是默认常规握手”，或以为 mTLS 只要客户端发一张公钥证书过去就算认证通过（漏掉私钥签名证明持有权）。
 
----
-
-**Q5.2【八股·L3·安全】什么是 SPIFFE / SPIRE 身份模型？为什么用证书里的 URI SAN（SPIFFE ID）比按 IP 或域名鉴权更适合云原生动态 Pod？**
+**Q9.2【八股·L3·安全】什么是 SPIFFE / SPIRE 身份模型？为什么用证书里的 URI SAN（SPIFFE ID）比按 IP 或域名鉴权更适合云原生动态 Pod？**
 
 - **人话版**：SPIFFE 是一套云原生工作负载身份标准，给每个跑起来的进程发一个统一格式的 URI 身份证（`spiffe://<trust-domain>/<path>`），装进短生命周期的 X.509 证书（SVID）里。在 K8s 这种 Pod 随时重建、IP 随时漂移复用的环境里，靠 IP 或 DNS 认人天然不可靠，而绑定在 mTLS 证书里的 URI SAN 是可密码学验证、随 Pod 生命周期签发和吊销的强身份。
 - **主线（照这条线讲）**：
@@ -60,9 +60,7 @@
   - 加分：指出 `len(cert.URIs) != 1` 校验、区别 DNS 面向服务而 SPIFFE 面向工作负载实例、结合真实角色路由隔离落地。
   - 红旗：把 SPIFFE 混同为普通 OAuth2/JWT 登录协议，或认为给 K8s Pod 配固定静态 IP 就能解决零信任身份问题。
 
----
-
-**Q5.3【八股·L2·安全】接口签名用 HMAC-SHA256 时，怎么防篡改、防重放，以及为什么要强制用常量时间比较（`hmac.Equal` / `hmac.compare_digest`）？**
+**Q9.3【八股·L2·安全】接口签名用 HMAC-SHA256 时，怎么防篡改、防重放，以及为什么要强制用常量时间比较（`hmac.Equal` / `hmac.compare_digest`）？**
 
 - **人话版**：HMAC-SHA256 用共享密钥给请求核心要素算消息认证码防篡改；抗重放至少要钉死时间窗、请求体摘要和响应回显时间戳（高敏场景再加 Nonce）；验签时必须用常量时间比较，否则普通的字符串 `==` 会在第一个不匹配的字节提前返回，给攻击者留下微秒级时序侧信道去逐字节爆破签名。
 - **主线（照这条线讲）**：
@@ -81,9 +79,7 @@
   - 加分：说出长度扩展攻击、规范化串需绑定 Method/Path/Body 摘要、双向签名里响应回显 `ts` 的意义，以及窗内重放靠 Nonce 或业务幂等兜底。
   - 红旗：以为加了 HTTPS 就不必防接口签名重放或不用常量时间比较，或者把 `SHA256(key + body)` 当作和 HMAC-SHA256 等价。
 
----
-
-**Q5.4【八股·L2·安全】无状态 HMAC Cookie Session 如何设计滑动过期（`exp`）与绝对上限（`max_exp`）？它最大的安全短板是什么？**
+**Q9.4【八股·L2·安全】无状态 HMAC Cookie Session 如何设计滑动过期（`exp`）与绝对上限（`max_exp`）？它最大的安全短板是什么？**
 
 - **人话版**：无状态 HMAC Cookie 把用户 ID、`sid`、滑动过期时间 `exp` 和绝对截止时间 `max_exp` 编码后附带 HMAC-SHA256 签名塞进浏览器 Cookie，服务端验签即放行、不查 Redis。活跃请求可以顺延 `exp`，但永远不能突破 `max_exp`；它最大的代价是服务端没有存状态，做不到立刻把单个已签发 Session 吊销踢下线。
 - **主线（照这条线讲）**：
@@ -102,9 +98,7 @@
   - 加分：给出 `new_exp = min(now + slide, max_exp)` 且不改 `sid`/`max_exp` 的细节、点出续期节流避免每次请求都下发 `Set-Cookie`、提出密钥环轮换或 `token_version` 演进路径。
   - 红旗：以为前端调用登出删掉 Cookie 后旧令牌就失效了，或者把敏感密码/隐私字段明文放进未加密的签名 Cookie 载荷里（混淆“防篡改签名”与“保密加密”）。
 
----
-
-**Q5.5【八股·L2·安全】CSRF 攻击的原理是什么？稳态 CSRF Token 为什么要绑定 `sid` 而不是每次 Session 续期都重新生成？**
+**Q9.5【八股·L2·安全】CSRF 攻击的原理是什么？稳态 CSRF Token 为什么要绑定 `sid` 而不是每次 Session 续期都重新生成？**
 
 - **人话版**：CSRF 利用的是浏览器“只要向目标域名发请求，就自动带上该域名的 Cookie”这个默认机制，诱骗用户在登录态下跨站触发非本意写操作。防 CSRF 的 Token 必须绑定在登录期内固定不变的 `sid` 上，否则用户在多个标签页并发操作时，一个标签页触发 Session 滑动续期换掉 Token，其他标签页的合法提交会立刻集体 `403`。
 - **主线（照这条线讲）**：
@@ -121,9 +115,7 @@
   - 加分：讲出无绑定 Double Submit 的 Cookie Tossing 漏洞、强调 `HMAC(csrf_secret, sid)` 的确定性绑定与“续期不换 `sid`”原则。
   - 红旗：以为前端加了 CORS 配置或者用了 JSON `Content-Type` 就能彻底替代 CSRF 防护，或把 CSRF Token 做成一次性用完即焚导致同页并发 AJAX 互相打架。
 
----
-
-**Q5.6【八股·L2·安全】能力级 RBAC（Capability-based RBAC）、默认受保护路由（Fail-Closed）与启动期密钥强校验各自守住哪一层风险？**
+**Q9.6【八股·L2·安全】能力级 RBAC（Capability-based RBAC）、默认受保护路由（Fail-Closed）与启动期密钥强校验各自守住哪一层风险？**
 
 - **人话版**：这三件事分别守住“越权细粒度、漏配裸奔、弱配置带病上线”三道门——能力级 RBAC 把业务接口和具体权限点绑定而不是写死角色名；默认受保护路由让新增接口天然带鉴权，避免研发忘加装饰器；启动期密钥强校验在进程启动第一秒就把缺密钥、弱口令、生产关鉴权直接拦死在发布门外。
 - **主线（照这条线讲）**：
@@ -139,9 +131,7 @@
   - 加分：明确区分认证（AuthN）与鉴权（AuthZ）两层、提到用 CI 路由巡检单测守住公开白名单、结合 `Fail-Fast` 配合 K8s 发布保活老副本。
   - 红旗：认为给接口加了登录校验就安全了（忽略能力级越权），或者在配置缺密钥时为了“服务能先起来”自动随机生成临时密钥/回退默认值。
 
----
-
-**Q5.7【八股·L3·架构】Python 的 GIL、`asyncio` 事件循环与 ASGI 协议（`scope, receive, send`）分别解决什么问题？为什么 I/O 密集型服务里一旦混入同步阻塞调用就会拖垮整个 worker？**
+**Q9.7【八股·L3·架构】Python 的 GIL、`asyncio` 事件循环与 ASGI 协议（`scope, receive, send`）分别解决什么问题？为什么 I/O 密集型服务里一旦混入同步阻塞调用就会拖垮整个 worker？**
 
 - **人话版**：GIL 是 CPython 保护对象引用计数的全局大锁，限制了单进程多线程利用多核 CPU；`asyncio` 用单线程事件循环 + 操作系统多路复用解决高并发 I/O 等待问题；ASGI 则是面向异步流式协议的 Web 网关接口。因为 `asyncio` 是协作式调度而非抢占式，一个协程里哪怕塞进 50ms 同步阻塞 I/O 或 CPU 死算，整个 worker 上所有并发连接都会同时卡死。
 - **主线（照这条线讲）**：
@@ -163,9 +153,9 @@
 
 ---
 
-## 5.2 原理深挖（Q5.8–Q5.13）
+## 9.2 原理深挖：防跨 CA 冒充、纯 ASGI、分级背压与 AST 脱敏（Q9.8–Q9.13）
 
-**Q5.8【原理·L4·安全】双 CA 单端口 mTLS 场景下，如果把两个 CA 证书都放进同一个 `tls.Config.ClientCAs` 会发生什么跨 CA 身份冒充漏洞？如何在 `VerifyConnection` 钩子里彻底阻断？**
+**Q9.8【原理·L4·安全】双 CA 单端口 mTLS 场景下，如果把两个 CA 证书都放进同一个 `tls.Config.ClientCAs` 会发生什么跨 CA 身份冒充漏洞？如何在 `VerifyConnection` 钩子里彻底阻断？**
 
 - **人话版**：把低权限域 CA 和高权限域 CA 塞进同一个 `ClientCAs` 池里，Go 标准库只会校验“客户端证书是不是池里任意一个 CA 签的”，完全不管哪个 CA 才有权签哪个身份。结果低权限 CA 只要签出一张伪造高权限 SPIFFE URI 的证书就能直接骗过握手。根治办法是在 `tls.Config.VerifyConnection` 里提取唯一 URI SAN，按身份前缀映射到**单一专属 Root Pool** 重新执行 `x509.Verify`，再叠加 HTTP 层的角色路由硬隔离。
 - **主线（照这条线讲）**：
@@ -187,9 +177,7 @@
   - 加分：准确写出 `VerifyConnection` + `leaf.Verify` 传入单一 `Roots` 和 `Intermediates` 及 `ExtKeyUsageClientAuth`、要求 `len(leaf.URIs) == 1`、说明 `VerifyConnection` 覆盖会话恢复优于 `VerifyPeerCertificate`，并配合 HTTP 层角色路由硬隔离。
   - 红旗：以为只要服务端校了 `cert.URIs[0]` 的字符串前缀就安全了（完全没意识到签名它的 CA 可能不是合法域 CA），或者主张拆两个端口就完事而答不出单端口下的密码学根因。
 
----
-
-**Q5.9【原理·L4·架构】在 FastAPI 中，为什么必须用纯 ASGI 中间件淘汰 Starlette 的 `BaseHTTPMiddleware`？请从 SSE 流式缓冲、`ContextVar` 丢失和 `ExceptionGroup` 三个底层机制拆解。**
+**Q9.9【原理·L4·架构】在 FastAPI 中，为什么必须用纯 ASGI 中间件淘汰 Starlette 的 `BaseHTTPMiddleware`？请从 SSE 流式缓冲、`ContextVar` 丢失和 `ExceptionGroup` 三个底层机制拆解。**
 
 - **人话版**：Starlette 的 `BaseHTTPMiddleware` 虽然写起来像 Flask 中间件一样顺手，但它在底层偷偷用 `anyio` 开了一个子任务和内存管道去跑下游路由。这直接引爆三个致命生产事故：SSE 流式响应被额外缓冲甚至堵死、下游鉴权写入 `ContextVar` 的 `actor_id` 在子任务退出后彻底丢失导致审计/access 日志全是空、以及异常被包成 `ExceptionGroup` 击穿全局异常处理器。高要求服务必须直接写纯 ASGI 中间件。
 - **主线（照这条线讲）**：
@@ -211,9 +199,7 @@
   - 加分：讲透 `copy_context()` 浅拷贝导致父子任务 `ContextVar` 单向隔离的机理、指出入站前 `scope["route"]` 未匹配需在 `finally` 读取，以及 `var.reset(token)` 防上下文污染。
   - 红旗：试图通过“在 `BaseHTTPMiddleware` 里塞一个可变 `dict` 传进 `request.state` 凑合解决 `actor_id`”而放任 SSE 缓冲和 `ExceptionGroup` 隐患继续存在，或分不清中间件注册顺序与洋葱模型执行方向。
 
----
-
-**Q5.10【原理·L4·架构】Python 异步服务里，日志落盘为什么会变成隐形延迟炸弹？如何用分级背压有界队列、异步 `DiskGuard` 和校验 PID 存活的原子 gzip 归档构建抗洪日志底座？**
+**Q9.10【原理·L4·架构】Python 异步服务里，日志落盘为什么会变成隐形延迟炸弹？如何用分级背压有界队列、异步 `DiskGuard` 和校验 PID 存活的原子 gzip 归档构建抗洪日志底座？**
 
 - **人话版**：默认日志库在请求协程里同步写盘、刷盘和抢轮转锁，一旦磁盘抖动或流量洪峰就会冻死 `asyncio` 单线程事件循环。稳健做法是按 `pid` 拆独立文件消灭多进程写锁，用有界队列把写盘卸给后台线程，队列满时“丢 `access` 保 `error/audit`”，把磁盘空间巡检挪到后台 `DiskGuard`，归档压缩前用 `os.kill(pid, 0)` 确认原进程已死再 `.tmp -> os.replace` 原子落盘。
 - **主线（照这条线讲）**：
@@ -238,9 +224,7 @@
   - 加分：点出 `os.kill(pid, 0)` 探测原进程存活、`copy(record)` 防污染控制台、异步 `DiskGuard` 挪出热路径，以及诚实指出降级直写在磁盘挂死时的阻塞边界。
   - 红旗：用无界队列（内存溢出炸弹）、队列满时 `queue.put()` 阻塞事件循环、或者直接往目标 `.gz` 路径边写边删源文件。
 
----
-
-**Q5.11【原理·L4·安全】对包含凭据的 YAML 配置文件做脱敏，为什么要用 AST 级（`*yaml.Node`）重写，而不是正则替换或“反序列化成 map 再序列化”？**
+**Q9.11【原理·L4·安全】对包含凭据的 YAML 配置文件做脱敏，为什么要用 AST 级（`*yaml.Node`）重写，而不是正则替换或“反序列化成 map 再序列化”？**
 
 - **人话版**：正则看不懂 YAML 的缩进、多行块和锚点别名，极易漏脱或改坏语法；反序列化成 map/struct 再写回会抹掉所有注释、顺序和未知扩展字段，还会被重复键（Duplicate Keys）绕过。用 `yaml.v3` 的 `*yaml.Node` 直接遍历语法树，既能原汁原味保留用户注释和格式，又能显式拒绝多文档、重复键和凭据位 Alias 绕过，把凭据安全替换为占位符。
 - **主线（照这条线讲）**：
@@ -261,9 +245,7 @@
   - 加分：精准点出重复键（Parser Differential）、多文档流和凭据位 Alias 绕过三大安全红线，以及 K8s `projected` 卷不用 `subPath` 支持原子热更新。
   - 红旗：觉得用 `re.sub(r'apiKey:\s*.*', ...)` 或者 `json.loads` / `yaml.safe_load` 再 `yaml.dump` 就能搞定生产级配置脱敏。
 
----
-
-**Q5.12【原理·L3·安全】Webhook 模板渲染为什么容易出现模板注入（SSTI）或二次插值漏洞？单遍标量扫描（Single-Pass Scanner）是怎么彻底堵死的？**
+**Q9.12【原理·L3·安全】Webhook 模板渲染为什么容易出现模板注入（SSTI）或二次插值漏洞？单遍标量扫描（Single-Pass Scanner）是怎么彻底堵死的？**
 
 - **人话版**：把用户可配的 Webhook 模板直接喂给通用模板引擎（如 Jinja2 / `text/template`），容易被打成服务端模板注入（SSTI）甚至 RCE；而自己图省事写循环 `ReplaceAll`，又会触发二次插值——第一轮替换进去的外部数据如果自带 `{{...}}`，第二轮会被再次展开泄密。彻底解法是手写“单遍标量扫描器”：从左到右只扫一遍原始模板，只允许查白名单标量，替换进去的文本直接进输出缓冲、游标绝不回头重扫。
 - **主线（照这条线讲）**：
@@ -282,9 +264,7 @@
   - 加分：指出白名单扁平标量映射、补充强调“单遍插值解决模板注入，但拼入 JSON/Shell 仍需目标上下文转义或参数化”、提到 Go `text/template` 暴露导出方法的风险。
   - 红旗：以为对用户输入做一次简单的黑名单过滤（比如把 `{{` 删掉）就够了，或者继续在不可信模板场景推荐使用 `eval` / Jinja2 沙箱。
 
----
-
-**Q5.13【原理·L4·安全】Coding Agent 的 Hook 或插件供应链存在什么 TOCTOU（检查时到使用时）篡改风险？“安装与信任解耦 + 源码 SHA-256 绑定校验”是怎么封堵的？**
+**Q9.13【原理·L4·安全】Coding Agent 的 Hook 或插件供应链存在什么 TOCTOU（检查时到使用时）篡改风险？“安装与信任解耦 + 源码 SHA-256 绑定校验”是怎么封堵的？**
 
 - **人话版**：Coding Agent 的 Hook 本质上是会在会话生命周期里自动跑起来的高权限脚本。如果“安装完就自动启用”，或者用户在界面审阅完代码到真正点击信任执行之间磁盘文件被调包（TOCTOU），就会变成静默 RCE。解法是把“安装”和“信任”彻底切开，审阅阶段对源码原文算 SHA-256 指纹，信任启用时必须回传该指纹并重算比对，只要变动哪怕一个字节就当场报错打回重审。
 - **主线（照这条线讲）**：
@@ -309,9 +289,9 @@
 
 ---
 
-## 5.3 品味与判断（Q5.14–Q5.16）
+## 9.3 安全品味与架构权衡（Q9.14–Q9.17）
 
-**Q5.14【品味·L3·架构】无状态 Cookie Session（无需 Redis）vs 有状态服务端 Session（可即时踢人）怎么选型？当业务从早期无状态演进到需要安全加固（如增加绝对上限或即时吊销）时，怎么做到 V1→V2 平滑升级？**
+**Q9.14【品味·L3·架构】无状态 Cookie Session（无需 Redis）vs 有状态服务端 Session（可即时踢人）怎么选型？当业务从早期无状态演进到需要安全加固（如增加绝对上限或即时吊销）时，怎么做到 V1→V2 平滑升级？**
 
 > 场景白话：团队做一个内部审批与策略控制台，早期部署越简单越好（单机/小集群不想为登录硬加一套高可用 Redis），但随着接入高敏业务，安全侧开始追问会话最长寿命和离职员工即时踢人。
 
@@ -335,9 +315,7 @@
   - 加分：给出“双版本宽容读、新版本续期写”的 V1→V2 平滑迁移细节，以及通过 `session_version` 或“只存提前吊销项的短黑名单”在不硬上 Redis 集群的情况下渐进补齐即时踢人。
   - 红旗：脱离运维成本无脑喊“生产必须上 Redis Cluster 存 Session”，或者上线 V2 格式时一刀切拒绝旧 Cookie 导致上班高峰全员掉线报错。
 
----
-
-**Q5.15【品味·L3·安全】在三层递归脱敏架构（事件总线、持久化入库、查询视图 + 日志副本）里，关键词子串匹配（比如含 `"account"` 就打码，结果把 `account_id` 也误杀了）如何与精准脱敏权衡？**
+**Q9.15【品味·L3·安全】在三层递归脱敏架构（事件总线、持久化入库、查询视图 + 日志副本）里，关键词子串匹配（比如含 `"account"` 就打码，结果把 `account_id` 也误杀了）如何与精准脱敏权衡？**
 
 > 场景白话：审批和交易系统为了防止用户凭据、API Key 或敏感账号信息外泄，在事件总线、入库、查询视图和日志四处都加了递归脱敏。上线后安全确实兜住了，但研发排查线上问题时崩溃地发现：日志和审计记录里连 `account_id` 都被打成了 `[REDACTED]`，根本对不上是哪个账户出的事。
 
@@ -361,9 +339,7 @@
   - 加分：提出 Schema 级 `SecretStr` 标注、用正/反例成对单测锁死“不漏密也不误杀”、用带盐截断哈希保留排障关联性、以及多层共用单一规则真源。
   - 红旗：主张“安全高于一切，误杀就误杀，日志看不懂忍着”，或者反过来为了排障方便把脱敏整层关掉。
 
----
-
-**Q5.16【品味·L4·架构】纯后端/执行节点架构里，“单向控制协议（CP -> Pod，Pod 绝不回连 CP）”相比传统 Agent 主动上报心跳（Worker -> CP）的优势与代价是什么？什么场景该选哪一种？**
+**Q9.16【品味·L4·架构】纯后端/执行节点架构里，“单向控制协议（CP -> Pod，Pod 绝不回连 CP）”相比传统 Agent 主动上报心跳（Worker -> CP）的优势与代价是什么？什么场景该选哪一种？**
 
 > 场景白话：设计面向不可信代码/自主 Agent 的集群执行系统时，团队对通信方向吵起来了——一派主张传统模式（Worker 启动后主动连控制面注册、推心跳、领任务），另一派主张彻底单向（Pod 断网孤立，只有控制面主动向 Pod 发请求，Pod 永远不许回连控制面）。
 
@@ -391,107 +367,7 @@
   - 加分：给出按负载形态分治的选型框架（同集群强隔离一次性任务用单向、跨 NAT/强交互用双 CA mTLS 双向通道）、提出“CP 发起的单向长轮询/SSE”折中优化，并提醒单向控制下依然要把 Pod 返回载荷视为不可信输入。
   - 红旗：觉得“只要用了单向控制，Pod 吐回来什么数据都能直接信”，或者忽略 K8s 以外跨 NAT 场景直接主张全宇宙都改成 CP 直连 Worker。
 
----
-
-## 5.4 工程实战与场景排错（Q5.17–Q5.19）
-
-**Q5.17【实战·L4·架构】设计一套面向高敏业务 API（如审批/交易后端）的全链路追踪与分级背压日志观测底座：要求不污染控制台原始 `LogRecord`、多 Worker 无写冲突、高并发不拖死接口、归档不产半压缩坏文件。**
-
-> 场景白话：这是一套基于 FastAPI（多进程 Uvicorn worker）部署的高敏审批与账本后端。你需要从请求进来到日志落盘归档，给出一套可直接落地的观测底座设计，既要能追清每条请求的 `request_id` 和真实 `actor_id`，又要经得起流量洪峰、磁盘告警和进程重启。
-
-- **参考思路（分层架构与核心机制）**：
-  1. **入口追踪层：纯 ASGI `RequestContextMiddleware`（零缓冲 + 同上下文）**
-     - 放弃 Starlette `BaseHTTPMiddleware`，直接实现 `__call__(scope, receive, send)`。
-     - 生成或透传受控格式 `request_id`（防日志换行注入），写入 `ContextVar`（`request_id_var`、`actor_id_var`），并在 `finally` 中 `reset(token)`。
-     - 包装 `send` 拦截 `http.response.start` 记录 HTTP 状态码并回写 `X-Request-Id` 响应头，对 `http.response.body` 零缓冲直传（兼容 SSE/流式响应）。
-     - 下游认证依赖 `get_current_actor` 在同一协程 Context 内设置 `actor_id_var`；`finally` 块在路由执行完成后读取 `scope.get("route")` 路由模板与 `actor_id_var`，写出结构化 `access` 日志，确保零漏记、零高基数 URL 爆炸。
-  2. **副本脱敏与语义分流层（不污染原始 `LogRecord`）**
-     - 日志按语义拆为 5 条独立流：`access`（访问流水）、`app`（常规应用）、`error`（异常告警）、`audit`（合规审批/资金操作）、`security`（鉴权失败/CSRF/越权拦截），按流配置独立保留天数。
-     - 脱敏处理器对每条待格式化记录先做 `copy(record)` 浅拷贝（必要时深拷贝 `extra`/dict 字段），仅在副本上运行统一脱敏规则集（凭据词根 + 安全 ID 豁免 + 值格式匹配），绝不原地修改原始 `LogRecord`，保证同一条日志流向开发控制台和其他下游 Handler 时互不污染。
-  3. **多 Worker 隔离与分级背压写盘层（不冲突 + 不拖死接口）**
-     - **文件命名进程隔离**：每个 worker 只写专属前缀文件 `<stream>.<utc_date>.<pid>.log`，彻底消灭多进程并发抢写锁和跨进程轮转踩踏；单文件支持 UTC 日切 + 20MB 体积轮转。
-     - **有界异步队列 + 分级背压**：建立容量 `Queue(10000)`，请求协程热路径只做非阻塞 `put_nowait`，由独立后台写入线程批量消费落盘。当队列满时触发分级决策：
-       - `access` 流：立即丢弃并递增原子丢弃计数器，由后台周期打印一条汇总告警（`dropped_access_logs=N`），绝不拖垮接口延迟。
-       - `error` / `audit` / `security` 关键流：降级同步直写保底，守住合规和排障底线（同时在监控中暴露 `fallback_sync_writes` 指标告警）。
-     - **异步 `DiskGuard`**：独立后台定时器周期刷新磁盘可用空间状态（如每隔几秒查一次 `disk_usage` 写入内存水位标）；写线程 O(1) 读水位标，低于安全阈值时自动熔断低优先级 `access`/`app` 写盘，避免把根分区打满拖垮数据库和容器。
-  4. **安全归档与清理层（不截断在写文件 + 防半压缩损坏）**
-     - `LogMaintenanceRuntime` 扫描历史未压缩日志分片，从文件名解析出来源 `pid`：
-       - 若为当前活跃文件或通过 `os.kill(pid, 0)` 探测到原 worker 进程仍存活（含 `PermissionError` 均保守判活），跳过不碰，避免截断正在写入的文件描述符。
-       - 确认原进程已退出（`ProcessLookupError`）或属于已关闭的历史轮转分片后，流式压缩至同目录临时文件 `<name>.gz.tmp`，刷盘关闭后调用 `os.replace(tmp, final_gz)` 原子落位，最后删除原 `.log` 文件。按各流保留策略清理过期 `.gz`。
-  5. **诚实的边界与上线配套**：
-     - 明确向团队交代两条残余边界：1）关键流降级直写+每行 `flush()` 在极端底层存储卡死（D 状态）时仍可能影响事件循环，因此高敏合规审计的**真源必须是数据库事务内的 `audit_records` 表**，文件日志是可观测副线；2）归档清理需接入运行期周期调度（避免只在进程启动时跑一次导致常驻长运行后历史分片堆积）。
-- **追问链**：
-  - *追问 1*：如果单台机器发生异常重启（如 `SIGKILL`），有界队列里还没来得及刷盘的几百条 `audit` 日志丢了怎么办？
-    - 答：高敏业务的关键审计证据绝对不能只靠异步内存日志队列兜底！像 `QuantAgent` 那样，审批决策和资金流水必须和业务状态变更在**同一个 PostgreSQL ACID 事务**里落入 append-only 的 `audit_records` / `wallet_ledger_entries` 表；文件日志解决的是运维观测与请求追踪，两者分层担责。
-  - *追问 2*：后台写入线程怎么处理进程优雅退出（`SIGTERM`）？
-    - 答：在 ASGI `lifespan` 的 shutdown 钩子里向队列发送哨兵停止信号，设置有限排空超时（如 3–5 秒）等后台线程把存量队列刷盘完毕并关闭文件句柄，超时则强制退出防卡死 K8s 滚动升级。
-- **及格线 / 加分 / 红旗**：
-  - 及格线：覆盖纯 ASGI 追踪、按 `pid` 分文件、有界队列分级丢弃 `access`、`copy(record)` 脱敏、先写 `.tmp` 再 `os.replace` 原子归档。
-  - 加分：讲清 `os.kill(pid, 0)` 判活边界、异步 `DiskGuard` 挪出热路径、`lifespan` 优雅排空、明确区分 DB 事务审计真源与异步日志副线的职责边界。
-  - 红旗：多 worker 共享一个日志文件靠 `RotatingFileHandler` 硬写，或用无界队列/全量同步写盘，或者把文件日志当成金融审批的唯一审计真源。
-
----
-
-**Q5.18【排错·L4·架构】FastAPI 上线了一个鉴权与追踪中间件后，出现两个诡异现象：1）Agent Chat 的 SSE 流式输出不再逐字蹦出，而是卡几十秒最后一次性全部吐出；2）access 日志里每条请求的 `actor_id` 全是 `null`，但业务接口明明鉴权成功了。给出完整排查链路与根治方案。**
-
-- **排查链路**：
-  - **第 0 步：先排外部代理干扰，快速收窄问题域**
-    - *看什么*：直接 `curl -N --no-buffer http://127.0.0.1:<port>/api/chat/stream` 绕过 Nginx/Ingress 直打 Uvicorn，同时对照上线前后的 git diff。
-    - *判据与分支*：如果直打 Uvicorn 流式正常、只有过 Nginx 才整包吐出，那是外部反代缓冲（需加 `X-Accel-Buffering: no` / `proxy_buffering off`）；如果**直打 Uvicorn 照样卡几十秒整包吐出，且同时伴随 `actor_id=null`**，立刻锁定故障在 FastAPI 应用内新上线的中间件，两件事同源！
-  - **第 1 层：查中间件实现基类（秒定主因）**
-    - *看什么*：打开新中间件代码，检查是否继承自 `starlette.middleware.base.BaseHTTPMiddleware`（或使用了 `@app.middleware("http")`，FastAPI 底层给这个装饰器套的正是 `BaseHTTPMiddleware`！）。
-    - *判据*：一旦命中 `BaseHTTPMiddleware` / `@app.middleware("http")`，两个看似毫不相干的现象立刻形成完整因果闭环。
-  - **第 2 层：验证 `actor_id` 为 `null` 的底层机制**
-    - *看什么*：检查 `get_current_actor` 依赖怎么写入 `actor_id`（通常是 `actor_id_ctx.set(actor.id)`），再看中间件记录 access 日志的位置（在 `response = await call_next(request)` 之后）。
-    - *根因*：`BaseHTTPMiddleware` 内部通过 `anyio.create_task_group()` 在独立子任务里执行 `call_next`。Python 在创建子任务时浅拷贝了一份 `ContextVar` 上下文；鉴权依赖在子任务副本里设置了 `actor_id`，子任务退出后副本销毁，外层中间件读父任务上下文永远拿到初始值 `None`（序列化为 JSON `null`）。
-  - **第 3 层：验证 SSE 被整包缓冲的底层机制**
-    - *看什么*：检查 SSE 响应链路是否经过 `BaseHTTPMiddleware` 的内存流（`MemoryObjectReceiveStream`）中转，或中间件在 `dispatch` 中为了记录响应大小/状态尝试遍历消费了 `response.body_iterator`（例如 `async for chunk in response.body_iterator` 攒完再重新构造 `Response`），或叠加多层 `BaseHTTPMiddleware` 造成流缓冲阻塞。
-    - *根因*：一方面 `BaseHTTPMiddleware` 本身把流式响应改成子任务 + 内存流中转，破坏原生背压和即时 flush；另一方面如果中间件代码为了统计响应字节或拦截错误去读/包装响应体，就会彻底把 `StreamingResponse` 消费完攒成整块内存，直到 Agent 生成结束才一次性发出。
-  - **第 4 层：止血与根治顺序**
-    1. **快速止血**：如生产受影响严重，先回滚该中间件发布（或仅对追踪中间件降级切回），立即恢复 SSE 首字延迟（TTFB）。
-    2. **彻底根治**：删除 `BaseHTTPMiddleware` 和 `@app.middleware("http")`，重写为**纯 ASGI 中间件**（如 `QuantAgent` 的 `RequestContextMiddleware`）：
-       - 在同一协程栈内直接执行 `await self.app(scope, receive, send_wrapper)`，不启 `anyio` 子任务，下游 `get_current_actor` 写入的 `actor_id` 在 `finally` 块里稳定可见；
-       - `send_wrapper` 仅旁路读取 `http.response.start` 的 `status` 和注入 `X-Request-Id`，遇到 `http.response.body` **零拷贝零缓冲直接 `await send(message)`**（如需统计字节数，只累加 `len(message.get("body", b""))` 绝不缓存字节）；
-       - 附带收益：同步消除了 `anyio` 子任务把业务异常包成 `ExceptionGroup` 击穿全局异常处理器的定时炸弹。
-    3. **回归验收补齐**：补两条自动化测试——1）流式 TTFB 测试（mock 一个每 100ms 吐一帧、共 5 帧的 SSE 接口，断言客户端在收到第 1 帧时总耗时远小于 500ms 且流未结束，而非等全量结束）；2）追踪闭环测试（带认证态请求后断言捕获的 access 日志中 `actor_id` 等于真实用户 ID 且非空）。
-- **及格线 / 加分 / 红旗**：
-  - 及格线：先 `curl -N` 排除 Nginx 缓冲，快速识别 `@app.middleware("http")` / `BaseHTTPMiddleware` 同源导致 `ContextVar` 丢失和 SSE 流缓冲，并提出改写纯 ASGI 中间件。
-  - 加分：点破 `@app.middleware("http")` 底层就是 `BaseHTTPMiddleware` 这一高频盲区、指出统计字节数只能累加 `len(body)` 不能缓存 chunk、补充流式 TTFB 自动化回归测试。
-  - 红旗：只顾着调 Nginx `proxy_buffering` 不看应用层，或者为了保留 `BaseHTTPMiddleware` 给 `actor_id` 打“挂在 `request.state` 上凑合用”的补丁却放任 SSE 流式和 `ExceptionGroup` 问题。
-
----
-
-**Q5.19【排错·L3·安全】审批控制台上线无状态 Cookie Session 和 CSRF 防护后，审核员习惯同时开 3–4 个浏览器标签页批单，静置半小时回来点“同意/驳回”就偶发 `403 CSRF token invalid`，刷新页面又好了。如何定位与根治？**
-
-- **排查链路**：
-  - **第 0 步：先区分 401（Session 失效）与 403（CSRF 校验失败），核对时间特征**
-    - *看什么*：查后端安全日志与审计日志，确认报错精确落在 CSRF 校验分支（`403`）而非 Cookie 过期（`401`）；注意用户描述的关键线索——“多标签页” + “静置半小时回来” + “刷新页面就好”。
-    - *判据*：“刷新页面就好”说明用户的登录态 Cookie 本身依然有效（没过期也没被踢），只是旧标签页前端手里拿着的 CSRF Token 和当前服务端期望值对不上了。
-  - **第 1 层：浏览器 DevTools 抓包复现多标签页并发序列**
-    - *看什么*：打开标签页 A 和标签页 B，模拟静置超过滑动续期阈值（例如 `exp` 过半，或者触发了自动续期窗口）。在标签页 A 发一个后台轮询或点击操作，观察响应头是否带了 **`Set-Cookie`**；随后立刻在未刷新的标签页 B 点“同意”，比对标签页 B 请求头里的 `Cookie` 与 `X-CSRF-Token`。
-    - *判据*：发现标签页 B 发出的 `Cookie` 已经是标签页 A 刚刚刷新落盘的**新版 Session Cookie**（因为浏览器同域 Cookie 全局共享），但标签页 B 内存/表单里携带的 `X-CSRF-Token` 还是半小时前打开页面时下发的**旧版 Token**！
-  - **第 2 层：审计服务端续期与 CSRF 派生源码（挖出根因）**
-    - *看什么*：看 Session 滑动续期代码和 CSRF Token 生成/校验代码。
-    - *常见两类典型 Bug*：
-      - **Bug A（绑定易变值）**：CSRF Token 计算成了 `HMAC(secret, raw_session_cookie)` 或把 `exp` 编进了 CSRF 派生输入。滑动续期一改 `exp`，整串 Cookie 签名变化，服务端按新 Cookie 算出的期望 CSRF Token 立刻变了，导致所有未刷新的其他标签页全部失效。
-      - **Bug B（续期换 `sid`）**：续期逻辑偷懒直接复用了“新建 Session”函数，每次续期都重新随机生成一个新 `sid` 并签发新 CSRF Token，同样把兄弟标签页的旧 Token 一锅端。
-  - **第 3 层：止血与彻底根治**
-    1. **核心根治（稳态 CSRF 绑定 `sid`）**：
-       - 登录创建 Session 时生成不可变的会话 ID `sid`，写入 Cookie 载荷；
-       - 滑动续期严格只推进 `exp = min(now + slide, max_exp)`，**绝不更换 `sid`**，也绝不修改 `max_exp`；
-       - CSRF Token 严格以 `HMAC-SHA256(csrf_secret, sid)` 确定性派生，校验端用 `hmac.compare_digest` 常量时间比对。只要还在同一次登录的 `max_exp` 生命周期内，无论哪个标签页触发多少次滑动续期，所有标签页的 CSRF Token 始终稳态一致！
-    2. **边界联调确认**：核查前端获取 CSRF Token 的渠道（如读非 `HttpOnly` 的 csrf cookie 或初始化接口），确保只有在真正重新登录换了新 `sid` 后才需要刷新 Token；如果旧版本存在历史 Session 没带 `sid` 字段，兼容迁移期统一引导一次重登或平滑升级 V2 格式。
-    3. **补强回归测试**：写一条端到端测试模拟双标签页——客户端 A/B 共用初始 Cookie 与 CSRF Token → 推进时钟过续期阈值 → 客户端 A 请求触发 `Set-Cookie` 续期 → 用续期后的新 Cookie 配客户端 B 持有的旧 CSRF Token 发 POST 审批请求 → 断言返回 `200` 而非 `403`；同时构造伪造/跨 `sid` Token 负例断言返回 `403`。
-- **及格线 / 加分 / 红旗**：
-  - 及格线：从“多标签页 + 静置 + 刷新即好”锁定是滑动续期导致 CSRF Token 漂移，定位到 CSRF 绑定了会变的 Cookie/`exp` 或续期换了 `sid`，提出绑定稳态 `sid` 根治。
-  - 加分：讲清浏览器同域 Cookie 全局共享与单标签页内存态割裂的并发时序、强调 `hmac.compare_digest` 校验、给出完整的双标签页时钟推进自动化回归测试设计。
-  - 红旗：建议“让前端每发一次 POST 前先发一个 GET 拿最新 CSRF Token”（既多一次 RTT 也没修后端根因，甚至遇到并发两次 POST 照样打架），或者干脆把 CSRF 校验关掉。
-
----
-
-## 5.5 开放加餐（Q5.20）
-
-**Q5.20【开放·L4·安全】当一个安全机制需要“默认拒绝（Fail-Closed）”时，如何避免它因为配置漏配或依赖抖动把正常业务全打挂？（在安全底线与可用性之间怎么划线）**
+**Q9.17【开放·L4·安全】当一个安全机制需要“默认拒绝（Fail-Closed）”时，如何避免它因为配置漏配或依赖抖动把正常业务全打挂？（在安全底线与可用性之间怎么划线）**
 
 > 场景白话：安全工程里人人都会背“宁可错杀不可放过（Fail-Closed）”，但真到了生产环境，如果因为运维漏配了一个环境变量、策略服务抖了 3 秒、或者 APIServer 重启了一下就把全公司审批流或几千个 Agent 全打挂，这个安全机制迟早会被业务方逼着降级成形同虚设的 Fail-Open。
 

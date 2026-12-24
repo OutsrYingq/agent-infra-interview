@@ -1,4 +1,4 @@
-# ch02 · Linux 内核隔离与子进程治理
+# ch07 · Linux 内核隔离与子进程治理
 
 > 覆盖：Linux Namespace（user/pid/net/mnt/ipc）与 Cgroup、User Namespace 非特权容器与 Capability 边界、僵尸/孤儿进程、进程组 PGID 与会话 SID、`PR_SET_CHILD_SUBREAPER` 与 `PR_SET_PDEATHSIG`、`O_NOFOLLOW`/`O_PATH`/`openat2(RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS)`、`tmpfs` 零落盘、沙箱技术谱系对比、容器内嵌套 Bubblewrap 排障（`hostUsers: false` + `procMount: Unmasked` + seccomp/AppArmor）、PGID 复用竞态与 `waitid(P_PID, pgid, WEXITED|WNOWAIT)`、`setsid` 逃逸与 PID ns 零泄漏、工作目录 TOCTOU 防护、不可信归档与 tar.gz 炸弹、三层沙箱与工具池复用选型、`collector` 特权收敛、全链路实战设计与排错、公有云多租户隔离演进。
 >
@@ -24,9 +24,11 @@
 
 ---
 
-## 2.1 八股题
+---
 
-**Q2.1【八股·L2·云原生】Linux Namespace（`user`/`pid`/`net`/`mnt`/`ipc`）和 Cgroup 各自管什么？两者配合如何构成容器的底层基石？**
+## 7.1 八股基础：Namespace、进程组与安全文件系统（Q7.1–Q7.7）
+
+**Q7.1【八股·L2·云原生】Linux Namespace（`user`/`pid`/`net`/`mnt`/`ipc`）和 Cgroup 各自管什么？两者配合如何构成容器的底层基石？**
 
 - **人话版**：Namespace 管的是**视图隔离（你能看见什么）**，Cgroup 管的是**资源限额（你最多能吃多少）**；容器在 Linux 内核眼里并不是一台虚拟机，本质上就是一个套了多层 Namespace 外壳、塞进 Cgroup 笼子、再叠上 seccomp/AppArmor 系统调用过滤的普通宿主机进程。
 - **主线（照这条线讲）**：
@@ -51,7 +53,7 @@
   - **加分**：点出 PID Namespace 中 `PID 1` 退出内核群发 `SIGKILL` 的特性、`pivot_root` 与 `chroot` 的差异、以及 Cgroup v2 统一树架构和 `pids.max` 防 fork 炸弹。
   - **红旗**：把容器说成“共享部分硬件的轻量虚拟机”，或者分不清“看不到进程（PID ns）”和“不能 fork 太多进程（Cgroup `pids.max`）”。
 
-**Q2.2【八股·L3·安全】User Namespace 非特权容器是怎么工作的？UID/GID 映射的原理是什么，容器里的 `CAP_SYS_ADMIN` 为什么不等于宿主机 root？**
+**Q7.2【八股·L3·安全】User Namespace 非特权容器是怎么工作的？UID/GID 映射的原理是什么，容器里的 `CAP_SYS_ADMIN` 为什么不等于宿主机 root？**
 
 - **人话版**：User Namespace 就像给进程发了一张“局部影帝身份证”——内核通过 `/proc/<pid>/uid_map` 把容器里的 UID 0 翻译成宿主机上一个毫无特权的普通 UID（比如 `100000`）；在这个新空间里进程拿着全套 `CAP_SYS_ADMIN` 权限去 `mount`、`unshare`，但一旦试图触碰不属于自己这个 User Namespace 的宿主机文件或全局内核资源，内核鉴权直接拒之门外。
 - **主线（照这条线讲）**：
@@ -70,7 +72,7 @@
   - **加分**：能点出 User Namespace 反而会**扩大内核提权漏洞暴露面**的硬币另一面，以及为什么沙箱内部要配 `--disable-userns` 或 seccomp 拦截嵌套 `CLONE_NEWUSER`。
   - **红旗**：认为“只要开了 User Namespace 就绝对不可能容器逃逸”（内核本身仍有 0-day 攻击面），或者以为容器内 UID 0 拥有宿主机全部 root 能力。
 
-**Q2.3【八股·L2·Go后端】僵尸进程（Zombie）和孤儿进程（Orphan）分别怎么产生？各自有什么真实危害，内核怎么处理它们？**
+**Q7.3【八股·L2·Go后端】僵尸进程（Zombie）和孤儿进程（Orphan）分别怎么产生？各自有什么真实危害，内核怎么处理它们？**
 
 - **人话版**：僵尸是“**儿子死了，老子还活着但一直不来收尸（调 `wait`/`waitpid`）**”，内核被迫留着它的进程表项保存退出码；孤儿是“**老子先死了，儿子还活着**”，内核会自动把它过继给 PID 1 或最近的 Subreaper。僵尸多了会把系统 PID 耗尽、锁死进程槽；孤儿多了如果没被正确收编清理，会变成后台偷偷吃光 CPU/内存甚至占着文件锁的幽灵进程。
 - **主线（照这条线讲）**：
@@ -88,7 +90,7 @@
   - **加分**：准确纠正“僵尸占大量用户内存”的误区（内存和 fd 早释了，留的是 `task_struct` 退出记录），说出 `PR_SET_CHILD_SUBREAPER` 截胡收养链的机制，以及为何不能用 `SIG_IGN` 逃避 `wait`。
   - **红旗**：说“发现僵尸进程直接 `kill -9 <zombie_pid>` 就能清掉”，或者说“僵尸进程会吃光机器内存和打开文件句柄”。
 
-**Q2.4【八股·L2·Go后端】进程组（PGID）和会话（SID / `setsid`）是什么关系？`kill(-pgid, SIGKILL)` 怎么工作，为什么它挡不住所有子进程？**
+**Q7.4【八股·L2·Go后端】进程组（PGID）和会话（SID / `setsid`）是什么关系？`kill(-pgid, SIGKILL)` 怎么工作，为什么它挡不住所有子进程？**
 
 - **人话版**：进程组是“同一批作业的打包标签”，会话是“一个终端登录下的若干进程组集合”；给子进程开新进程组（`Setpgid: true`）后，发 `kill(-pgid, SIGKILL)` 能把同组里所有后代一锅端，但只要里面有个狡猾的子进程自己调一次 `setsid()` 或 `setpgid(0, 0)` 跳槽出去另立门户，这招立刻失效，它会彻底逃出追杀继续在后台狂跑。
 - **主线（照这条线讲）**：
@@ -99,7 +101,7 @@
   3. **为什么 `kill(-pgid, SIGKILL)` 挡不住所有逃逸子进程（三大漏洞）**：
      - **漏洞 1：子进程主动 `setsid()` 或 `setpgid(0, 0)` 换组**。例如 Agent 跑的脚本里启动了后台 daemon（`nohup`、`setsid ...`、Docker/Node/Python 某些工具链自动建新进程组），它的 PGID 已经变成新值了，`kill(-old_pgid, SIGKILL)` 完全打不到它！
      - **漏洞 2：竞态窗口内 `fork` 出新组**。在发 `SIGKILL` 之前或 `exec` 启动瞬间，子进程已经派生并换组。
-     - **漏洞 3：PGID 复用误杀（更致命）**。如果父进程先 `waitpid` 把组长收尸了，哪怕组里还有孙子活着，内核也可能把刚回收的那个数字 PID 立刻分给一个毫不相干的新进程；你再发 `kill(-pgid, SIGKILL)` 就可能错杀无辜（详见 Q2.10）。
+     - **漏洞 3：PGID 复用误杀（更致命）**。如果父进程先 `waitpid` 把组长收尸了，哪怕组里还有孙子活着，内核也可能把刚回收的那个数字 PID 立刻分给一个毫不相干的新进程；你再发 `kill(-pgid, SIGKILL)` 就可能错杀无辜（详见 Q7.10）。
   4. **如何从根上堵死换组逃逸**：仅靠 PGID 是用户态“君子协定”，要强制管住调 `setsid` 的不可信代码，必须上内核硬边界——**独立 PID Namespace**（杀掉命名空间 `PID 1`，内核无视 PGID/SID 团灭内部所有进程）或 **Cgroup v2 `cgroup.kill`**（往专属任务 cgroup 写 `1`，内核原子杀光该 cgroup 内全部进程）。
 - **补充弹药（追问再掏）**：
   - **小心 `kill(-1, SIGKILL)` 的灭霸事故**：如果代码里有 bug，把未初始化的 `pgid = 0` 或错误值 `-1` 传进了 `kill`，`kill(0, sig)` 会打向调用者自己的整个进程组，而 `kill(-1, sig)` 会给**当前用户有权限杀的所有进程**群发 `SIGKILL`——发负数信号前务必做 `if pgid > 1` 防呆断言！
@@ -109,7 +111,7 @@
   - **加分**：提到 `pgid > 1` 防 `kill(-1)` / `kill(0)` 误杀自己的防呆边界，以及用独立 PID Namespace 或 Cgroup v2 `cgroup.kill` 彻底封堵 `setsid` 逃逸。
   - **红旗**：以为在 Go 里设了 `Setpgid: true` 再 `kill(-pid, SIGKILL)` 就能保证 100% 杀干净所有子孙进程。
 
-**Q2.5【八股·L3·安全】`PR_SET_CHILD_SUBREAPER` 和 `PR_SET_PDEATHSIG` 各自解决什么问题？为什么在 Go 里用 `Pdeathsig` 经常踩“线程退出触发误杀”的坑？**
+**Q7.5【八股·L3·安全】`PR_SET_CHILD_SUBREAPER` 和 `PR_SET_PDEATHSIG` 各自解决什么问题？为什么在 Go 里用 `Pdeathsig` 经常踩“线程退出触发误杀”的坑？**
 
 - **人话版**：`PR_SET_CHILD_SUBREAPER` 是给**父进程**装的“孤儿拦截网”，防止孙子进程父死后逃给系统 PID 1 失控；`PR_SET_PDEATHSIG` 是给**子进程**绑的“同归于尽项圈”，父亡子死；但 Linux 内核里 `Pdeathsig` 绑死的不是“父进程”，而是**执行 `fork` 的那个 OS 线程（M）**——Go 运行时随时会把阻塞/闲置的 M 销毁掉，一旦那个 M 退出，明明 Go 主进程还活蹦乱跳，内核照样立刻把子进程毙了！
 - **主线（照这条线讲）**：
@@ -134,7 +136,7 @@
   - **加分**：讲出 `fork` 到 `prctl` 之间检查 `getppid()` 防竞态、Go 里用 `runtime.LockOSThread()` 固定发车线程直至 `Wait` 完成、以及 SUID 程序会清空 `Pdeathsig`。
   - **红旗**：在 Go 的普通 HTTP Handler goroutine 里随手设 `Pdeathsig: SIGKILL` 启动后台长任务，完全不知道线程退出会随机秒杀健康子进程。
 
-**Q2.6【八股·L3·安全】`O_NOFOLLOW`、`O_PATH` 和 `openat2(RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS)` 如何在内核层面彻底防路径穿越与符号链接跟随？**
+**Q7.6【八股·L3·安全】`O_NOFOLLOW`、`O_PATH` 和 `openat2(RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS)` 如何在内核层面彻底防路径穿越与符号链接跟随？**
 
 - **人话版**：这三个系统调用特性是内核文件安全的三层递进——`O_NOFOLLOW` 只拦路径**最后一段**不是软链，但拦不住中间目录是软链；`O_PATH` 让你安全拿到一个“只指代位置、绝不触发设备/FIFO 副作用”的目录句柄；而 Linux 5.6+ 的 `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)` 则是终极形态，由内核 VFS 一次性沿整条路径逐段锁死，既禁止越出根 `dirfd`，又禁止路径里任何一节出现符号链接。
 - **主线（照这条线讲）**：
@@ -158,7 +160,7 @@
   - **加分**：讲清 `O_PATH` 不触发 FIFO 阻塞与设备打开副作用的用法，以及 `RESOLVE_NO_MAGICLINKS` 对 `/proc/self/fd` 瞬移的防护。
   - **红旗**：以为在 `open()` 里加上 `O_NOFOLLOW` 就能彻底防住路径里所有符号链接穿越。
 
-**Q2.7【八股·L2·安全】`tmpfs` 内存盘挂载的底层原理是什么？为什么放敏感凭据（如 MCP 原生配置、密钥文件）常强调“只写 `tmpfs` 零落盘”？**
+**Q7.7【八股·L2·安全】`tmpfs` 内存盘挂载的底层原理是什么？为什么放敏感凭据（如 MCP 原生配置、密钥文件）常强调“只写 `tmpfs` 零落盘”？**
 
 - **人话版**：`tmpfs` 是直接借用 Linux 内核 Page Cache（内存页缓存）构建的虚拟文件系统，文件数据只活在内存里、从不经过块设备驱动刷到 SSD/HDD；把 API Key、Token、MCP 原生凭据只写进 `tmpfs`（在 K8s 里即 `emptyDir: {medium: Memory}`），能保证容器一销毁或节点一断电密钥立刻彻底蒸发，不留磁盘残留、快照备份或已删文件的数据块取证风险。
 - **主线（照这条线讲）**：
@@ -181,9 +183,9 @@
 
 ---
 
-## 2.2 原理深挖
+## 7.2 原理深挖：沙箱谱系、嵌套 userns 与防 PGID 复用（Q7.8–Q7.13）
 
-**Q2.8【原理·L4·安全】Agent 沙箱技术谱系深度对比：Bubblewrap、Landlock+seccomp、普通容器、gVisor、Firecracker microVM 在隔离边界、启动开销和内核攻击面上怎么选？**
+**Q7.8【原理·L4·安全】Agent 沙箱技术谱系深度对比：Bubblewrap、Landlock+seccomp、普通容器、gVisor、Firecracker microVM 在隔离边界、启动开销和内核攻击面上怎么选？**
 
 - **人话版**：沙箱本质是在**“隔离强度（共享多少内核代码）”**与**“启动延迟 / 内存密度 / 运维复杂度”**之间做光谱权衡——从纯共享宿主机内核的 Landlock/seccomp → 命名空间轻量视图 Bubblewrap / 普通容器 → 用户态拦截内核的 gVisor → 独立硬件虚拟化内核的 Firecracker microVM，每升一档安全性跃升，同时冷启动、内存税和 K8s/硬件适配门槛也跟着涨；没有万能银弹，必须按代码可信度与租户模型对号入座。
 - **主线（照这条线讲）**：
@@ -210,7 +212,7 @@
   - **加分**：能点出 Coding Agent 高频小文件 syscall 密集特征对 gVisor 的性能冲击，以及“容器内嵌套选 bwrap + Landlock/seccomp 做纵深，公有云陌生人代码必须上 microVM”的务实判断。
   - **红旗**：把 Bubblewrap 说成“和虚拟机一样安全”，或者不看底层基础设施限制张口就说“在普通云厂商虚拟机 K8s 节点里直接全上 Firecracker”（普通云 ECS 往往不开放嵌套 KVM）。
 
-**Q2.9【原理·L4·云原生】在 K8s 容器里再跑 Bubblewrap 为什么经常报 `Failed to make / slave: Permission denied` 或挂载 `/proc` 失败？`hostUsers: false`、`procMount: Unmasked` 与 seccomp/AppArmor 是怎么联动的？**
+**Q7.9【原理·L4·云原生】在 K8s 容器里再跑 Bubblewrap 为什么经常报 `Failed to make / slave: Permission denied` 或挂载 `/proc` 失败？`hostUsers: false`、`procMount: Unmasked` 与 seccomp/AppArmor 是怎么联动的？**
 
 - **人话版**：标准 K8s 容器默认给安全锁上得太死——**AppArmor/seccomp 拦了 `unshare(CLONE_NEWUSER)` 和 `mount`、容器默认共享宿主机 User Namespace 且没有 `CAP_SYS_ADMIN`、更要命的是容器运行时在 `/proc` 下打了十几个只读遮蔽挂载（maskedPaths）**，导致内核为了防越狱直接禁止在子命名空间里重新挂 `/proc`；根治不是把容器变成极其危险的 `privileged: true`，而是精准组合 **`hostUsers: false` + `procMount: Unmasked` + 放行必要 syscall 的 seccomp/AppArmor**。
 - **主线（照这条线讲）**：
@@ -236,7 +238,7 @@
   - **加分**：精准点出内核 `fs_fully_visible()` 检查机制（防绕过 `maskedPaths`）、Ubuntu 新版 AppArmor 限制非特权 UserNS 的真实坑，以及 `hostUsers: false` 对 Linux 内核 idmapped mounts 的底层依赖。
   - **红旗**：给出的解决方案是“直接给容器加 `privileged: true` 或者挂 `CAP_SYS_ADMIN` 到宿主机命名空间就行”。
 
-**Q2.10【原理·L5·Go后端】深度解析 PGID 复用竞态：为什么常规 `waitpid` 之后发 `kill(-pgid, SIGKILL)` 可能误杀毫不相干的新进程？`waitid(P_PID, pgid, WEXITED|WNOWAIT)` + 全局互斥锁隔离 `Start`/`Reap` 如何根治？**
+**Q7.10【原理·L5·Go后端】深度解析 PGID 复用竞态：为什么常规 `waitpid` 之后发 `kill(-pgid, SIGKILL)` 可能误杀毫不相干的新进程？`waitid(P_PID, pgid, WEXITED|WNOWAIT)` + 全局互斥锁隔离 `Start`/`Reap` 如何根治？**
 
 - **人话版**：在 Linux 里，只要你把进程组长 `waitpid` 收尸了，那个数字 PID 就立刻被内核放回号码池，可能下一微秒就分给了一个完全不相关的业务新进程（甚至正好成了新进程组长）；如果你先 `waitpid` 发现主进程死了、再去补一枪 `kill(-pgid, SIGKILL)` 清扫孙子进程，这一枪极有可能精准毙掉那个无辜新进程！根治方法是两板斧：**① 用 `waitid(..., WEXITED|WNOWAIT)` 只窥探退出状态但不拔掉僵尸（用僵尸尸体把 PID/PGID 占坑钉死），趁着号码还被锁死立刻发 `kill(-pgid, SIGKILL)` 扫清全部残余孙子，最后才正式 `waitpid` 收尸释放号码；② 用全局互斥锁隔离进程内所有 `Start()` 与 `Reap()`，彻底掐断同进程内自己复用自己刚释放 PGID 的竞态窗口。**
 - **主线（照这条线讲）**：
@@ -270,7 +272,7 @@
   - **加分**：能讲出“并发取消协程发 `kill` vs 回收协程最后正式 `waitpid`”之间的二级竞态，用 `pgreap.mu` + `reaped` 标志位闭环解决，并能对比 `pidfd_send_signal` 的内核版本边界。
   - **红旗**：认为“Linux 的 PID 是 32 位很大，不会这么巧被复用”（容器内高密并发短进程 + 默认 32768 `pid_max` 下几分钟就能绕回一圈），或者根本没听过 `WNOWAIT`。
 
-**Q2.11【原理·L4·安全】如果恶意或失控的子进程调用 `setsid` 脱离了原来的进程组，为什么 PID Namespace 配合 `bwrap` 的 `--die-with-parent` 依然能做到 500 轮压测零进程泄漏？**
+**Q7.11【原理·L4·安全】如果恶意或失控的子进程调用 `setsid` 脱离了原来的进程组，为什么 PID Namespace 配合 `bwrap` 的 `--die-with-parent` 依然能做到 500 轮压测零进程泄漏？**
 
 - **人话版**：`setsid` 能骗过进程组（PGID），但绝对逃不出它出生时所在的 **PID Namespace**；在 `--unshare-pid` 下，Bubblewrap 里的初始进程就是这个新命名空间的 `PID 1`，一旦宿主管家退出或超时强杀该 `PID 1`（或 `--die-with-parent` 触发 `PID 1` 自杀），Linux 内核直接在底层遍历该 PID Namespace 里的所有进程表项，无视任何 `setsid`/双 fork 守护进程技巧，统一群发不可捕获的 `SIGKILL` 一网打尽。
 - **主线（照这条线讲）**：
@@ -292,7 +294,7 @@
   - **加分**：点出 Linux 对 `PID 1` 的特殊信号规则（同空间未注册处理函数的 `SIGTERM` 会被忽略，`bwrap` 内置轻量 `PID 1` 转发退出码和收僵尸），以及外层仍需 `wait` 回收 `bwrap` 本身防外层僵尸。
   - **红旗**：认为 `--die-with-parent` 只是帮子进程发一个 `SIGTERM` 通知它优雅退出，或者忘了外层 `bwrap` 进程本身依然需要父进程 `wait`。
 
-**Q2.12【原理·L4·安全】启动子进程指定工作目录（`cmd.Dir`）为什么存在 TOCTOU 攻击？如何结合 `os.OpenRoot` 与 `/proc/self/fd/<fd>` 把目录校验和子进程切换变成原子的？**
+**Q7.12【原理·L4·安全】启动子进程指定工作目录（`cmd.Dir`）为什么存在 TOCTOU 攻击？如何结合 `os.OpenRoot` 与 `/proc/self/fd/<fd>` 把目录校验和子进程切换变成原子的？**
 
 - **人话版**：Go 的 `exec.Command` 的 `cmd.Dir` 字段接收的是一个**路径字符串**，底层的 `fork+exec` 在子进程里按字符串调一次 `chdir(dir)`——如果在你校验路径合法之后、`chdir` 执行之前的微秒间隙里，工作区里的并发恶意进程把那个目录删掉并替换成指向宿主机敏感目录（如 `/etc` 或 `/proc/1/root`）的符号链接，子进程就会一头扎进禁区！解法是先用 `os.OpenRoot` 打开目标目录拿到锚定真实 inode 的文件描述符 `fd`，校验通过后把 `/proc/self/fd/<fd>`（或继承的 fd）喂给子进程 `chdir`，把“检查”和“切换”死死钉在同一个 inode 上。
 - **主线（照这条线讲）**：
@@ -314,7 +316,7 @@
   - **加分**：点出 Go 的 `O_CLOEXEC` 与 `forkExec` 执行顺序（`chdir` 在 `execve` 之前生效，`execve` 后内核自动关闭防宿主机 fd 泄露进沙箱），以及必须加 `runtime.KeepAlive(dirFile)` 防止 GC 提前跑 finalizer 关掉 fd！
   - **红旗**：把宿主机根目录的 `dirfd` 不设 `O_CLOEXEC` 直接继承进了沙箱子进程（等于亲手递给攻击者一把越狱钥匙）。
 
-**Q2.13【原理·L4·安全】不可信目录归档与 tar.gz 炸弹有哪些攻击手法？解压端的深度/链接拦截，以及采集端的 `fstat`/`lstat` `SameFile` + 字节数核验怎么防并发篡改？**
+**Q7.13【原理·L4·安全】不可信目录归档与 tar.gz 炸弹有哪些攻击手法？解压端的深度/链接拦截，以及采集端的 `fstat`/`lstat` `SameFile` + 字节数核验怎么防并发篡改？**
 
 - **人话版**：把用户或 Agent 生成的目录打成/解开 `.tar.gz` 时，攻击者能玩出至少六种花样——**压缩炸弹打爆内存/磁盘、超深目录路径把 Go 标准库或系统栈打爆、Tar Slip `../` 越界写宿主机、软硬链+设备节点偷读文件、以及采集阶段趁你边打包边篡改文件/替换软链**；必须把防护拆成“解压端 Two-Pass 预检 + `os.Root` 写入 + 满盘回滚”和“采集端先确认全员死绝 + `fstat/lstat SameFile` + 精确字节数与 SHA-256 核验”两道铁闸。
 - **主线（照这条线讲）**：
@@ -343,9 +345,9 @@
 
 ---
 
-## 2.3 品味与判断
+## 7.3 工程品味与云原生演进（Q7.14–Q7.17）
 
-**Q2.14【品味·L4·架构】Agent 平台为什么要把沙箱做成三层分层隔离（交互工作区 vs 自主 Run vs 断网读写分离工具池），而不是一刀切全部上最重隔离？**
+**Q7.14【品味·L4·架构】Agent 平台为什么要把沙箱做成三层分层隔离（交互工作区 vs 自主 Run vs 断网读写分离工具池），而不是一刀切全部上最重隔离？**
 
 > 场景白话：安全同学常问“为什么不干脆全平台一律断网、只读、每调一次工具起一个全新最重沙箱？”——这个问题考的是你能不能在真实安全威胁模型和 Agent 可用性/成本/延迟之间画出清晰的分层边界。
 
@@ -374,7 +376,7 @@
   - **加分**：结合 Prompt Injection 威胁模型讲清为什么工具池要做到“无密钥 + 断网 + `ro/rw` 读写分离”，做到哪怕工具被完全劫持也零外泄。
   - **红旗**：盲目主张“所有环节全上最重隔离（或全裸奔只靠提示词约束 Agent 不要干坏事）”。
 
-**Q2.15【品味·L3·架构】工具执行池为什么选择“单任务内懒启动常驻 `bwrap` 子进程复用”，而不是每次 tool call 都重新 `fork+exec` 拉起一个新沙箱？**
+**Q7.15【品味·L3·架构】工具执行池为什么选择“单任务内懒启动常驻 `bwrap` 子进程复用”，而不是每次 tool call 都重新 `fork+exec` 拉起一个新沙箱？**
 
 > 场景白话：一个 Coding Agent 解一道复杂 bug 往往要连续调用 20–50 次文件搜索/读取工具。面试官想听你如何权衡“每次冷启动的极致干净”和“单任务内复用的 30 倍性能提速”，以及怎么防止复用带来跨任务污染。
 
@@ -396,7 +398,7 @@
   - **加分**：讲出 `ro`/`rw` 双池分拆懒启动（没用到写工具零启动成本）、以及单次异常/超时直接杀毁整池重建的“不可变自愈”原则。
   - **红旗**：为了追求极致性能建议“全局建一个跨租户/跨任务常驻沙箱池复用，每次任务完事跑一下 `rm -rf /tmp/*` 清场”。
 
-**Q2.16【品味·L4·安全】一次性任务 Pod 里的 `collector` 容器为了强杀任务进程和采集产物，拿到了 `UID 0 + KILL / DAC_OVERRIDE`，这是否破坏了安全边界？如何评估和收窄？**
+**Q7.16【品味·L4·安全】一次性任务 Pod 里的 `collector` 容器为了强杀任务进程和采集产物，拿到了 `UID 0 + KILL / DAC_OVERRIDE`，这是否破坏了安全边界？如何评估和收窄？**
 
 > 场景白话：一次性任务 Pod 里有三个容器：`inputs`（init 解压）→ 非 root 的 `task`（跑不可信 Agent）→ `collector`（负责收尾杀残留进程和打包产物）。为了让 `collector` 既能强杀非 root 的 `task` 进程，又能读到 `task` 创建的任何 `chmod 000` 奇葩权限文件，它拿了 `UID 0` 和 `CAP_KILL`/`CAP_DAC_OVERRIDE`。安全评审必然挑战你：这算不算留了个提权后门？
 
@@ -420,110 +422,7 @@
   - **加分**：提出用 `CAP_DAC_READ_SEARCH` 替换 `CAP_DAC_OVERRIDE`、叠加 `hostUsers: false`、以及严防通过 `/proc/<pid>/cmdline` 泄露密钥的极深实战洞察。
   - **红旗**：要么拍胸脯说“反正是容器里的 UID 0 完全没风险”，要么不考虑 `task` 反杀 `collector` 就直接拍脑袋说“把俩容器设成同一个普通 UID 就完事了”。
 
----
-
-## 2.4 工程实战与场景排错
-
-**Q2.17【实战·L4·安全】设计一套面向不可信 Agent 代码的“输入解包 → 隔离执行 → 产物采集”全链路防逃逸架构，要求兼顾防目录穿越、防进程残留、防外联泄密和可验证回滚。**
-
-> 场景白话：这是一道典型的 Agent Infra 系统设计大题。你需要把一次不可信代码执行任务拆成三个阶段，讲清楚每一阶段的信任边界、防线落点、以及阶段之间如何交接才不会在缝隙里被钻空子。
-
-- **参考思路（三段式纵深防线架构）**：
-  1. **外层底座先立规矩（Pod 与网络围栏，任务启动前生效）**：
-     - **网络围栏前置核验**：绝不盲信“集群装了 CNI 应该有 NetworkPolicy 吧”。任务调度前先累加核验目标命名空间的 default-deny `NetworkPolicy` 生效，并用**无网探针 Pod**真实验证出站外联确实被阻断，防底层 CNI 策略失效“裸奔放行”。
-     - **节点与 Pod 安全基线**：`hostUsers: false` + 独立 Cgroup 限额（CPU / Memory / `pids.max`）+ 禁特权容器 + 共享 Pod PID Namespace（仅用于 `collector` 监杀 `task`）。
-  2. **阶段一：输入解包（`inputs` InitContainer）——防压缩炸弹、Tar Slip 与脏盘**：
-     - **输入约束**：只接受只读拉取的压缩包，禁止以 root 跑解包或直接写入宿主机路径。
-     - **Two-Pass 流式校验**：Pass 1 不落盘，硬限解压总字节、文件总数、单文件上限、**目录嵌套深度 `depth <= 32`**，并拒收一切软链/硬链/设备/FIFO/绝对路径/`..`。
-     - **内核原子落盘 + 逆序回滚**：Pass 2 经 Go `os.Root` 写入共享工作区卷；记下创建路径栈，中途遇磁盘满或校验失败立刻逆序删除回滚，绝不让半截脏数据进入执行阶段。
-     - **InitContainer 天然生命周期隔离**：解包完 `inputs` 容器彻底退出销毁，其拉取输入包用的存储凭据**永远不会进入**下一阶段的 `task` 容器！
-  3. **阶段二：隔离执行（非 root `task` 容器 + Bubblewrap）——防外联、防逃逸、防进程残留**：
-     - **极简运行态**：非 root UID 运行，无任何平台密钥、无控制面回连凭据、工作区外全部只读最小 rootfs；如属无网任务由外层 NetworkPolicy 彻底断网，或内层再套 `bwrap --unshare-net --unshare-ipc --unshare-pid --disable-userns`。
-     - **防启动 TOCTOU**：工作目录绑定走 `os.OpenRoot` + `/proc/self/fd/<fd>`。
-     - **进程零泄漏组合拳**：外层宿主管家开 `PR_SET_CHILD_SUBREAPER`，子进程设 `Setpgid` + `Pdeathsig` + 独立 PID Namespace（挡死 `setsid` 逃逸），清理严格走 `unix.Waitid(P_PID, pgid, WEXITED|WNOWAIT)` + `pgreap.mu` 隔离 `Start`/`Reap`，彻底消灭 PGID 复用误杀。
-  4. **阶段三：产物采集与验证（`collector` Sidecar）——防活进程篡改与传输掉包**：
-     - **单向控制 + 强鉴权**：控制面主动调用 `collector`，不让 `collector` 反连持有高权凭据；接口走双向 HMAC-SHA256（±5 分钟时间偏斜窗 + 响应回显 `ts` 防重放）。
-     - **先清场再采集**：先向 `task` UID 全部存活进程发 `SIGKILL`，调用 `/collect` 时复查 `UIDPIDs`，只要还有任一活进程立刻返回 **`409 processes_alive`** 阻断采集，从物理上掐死并发篡改。
-     - **内核级安全读取与完整校验**：通过 `os.Root` / `openat2(RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS)` 打开产物文件，做 `fstat`/`lstat` `SameFile` 核验与普通文件校验（挡住 FIFO 阻塞攻击），精确核对写入 tar 字节数等于 `fstat.Size()`，边打包边算 **`BundleSHA256`** 交由控制面逐字节复验；最后整 Pod 销毁清理卷，不留历史垃圾。
-- **追问链**：
-  - **追问 1**：如果任务执行完需要回传 500 MiB 的大产物，怎么防 `collector` 打包时 OOM？
-    - 思路：严格**流式归档**（`tar.Writer` → `gzip.Writer` → `io.MultiWriter(httpResp, sha256Hasher)` 边读边压边推），严禁先在内存里拼完整 `bytes.Buffer` 或在 `tmpfs` 里落一份完整副本；同时给产物总大小设硬上限超限早停。
-  - **追问 2**：这套三容器一次性 Pod 冷启动会不会很慢？你们怎么优化的？
-    - 思路：在 Agent Platform 里通过剥离冗余基座镜像（如 OCI 精简与启动流程优化）、并行化清理期回收，把 Pi 一次性任务启动耗时从 **29 s 压到 8 s**，清理期并发提速 **7.6–11×**；对需要毫秒级高频交互的场景则走常驻 Worker + 工具池复用，两套形态各司其职。
-- **及格线 / 加分 / 红旗**：
-  - **及格线**：把输入、执行、采集三段清晰隔离开，覆盖“防穿越（`os.Root`/`openat2`）+ 防残余（PID ns/`waitid`）+ 防外联（NetworkPolicy/`unshare-net`）+ 防采集篡改（先杀进程再采+校验）”。
-  - **加分**：能点出用 InitContainer 物理隔离拉取凭据、前置无网探针验证 NetworkPolicy、Two-Pass + 满盘逆序回滚、以及流式归档算 `BundleSHA256` 防 OOM。
-  - **红旗**：把解包、执行不可信代码、上传结果全部塞进同一个脚本/容器里顺序执行（不可信代码直接就能偷到上传/下载存储的 AK/SK 密钥，还能改写回传逻辑）。
-
-**Q2.18【排错·L4·云原生】Linux Worker 跑了一天后出现大量 `<defunct>` 僵尸进程，且任务并发槽逐渐被占满无法接新任务，给出从观测命令到根因分支的完整排障链路。**
-
-- **排查链路**：
-  - **第 0 步：先看是谁的僵尸，别盲杀（30 秒锁定“不收尸的爹”）**
-    - 在容器/节点内执行：
-      ```bash
-      ps -eo pid,ppid,pgid,stat,comm | awk '$4 ~ /Z/ {print}' | head -n 30
-      # 按 PPID 聚合统计，一眼锁定罪魁祸首父进程
-      ps -eo ppid,stat | awk '$2 ~ /Z/ {cnt[$1]++} END {for (p in cnt) print cnt[p], p}' | sort -nr
-      ```
-    - 同时检查容器 Cgroup PIDs 水位，确认是否逼近 `pids.max`：
-      ```bash
-      cat /sys/fs/cgroup/pids.current /sys/fs/cgroup/pids.max
-      ```
-    - **判据分流**：根据上面聚合出的僵尸集中挂在哪个 `PPID` 下面，直接切进三条根因分支！
-  - **第 1 层：三大根因分支排查**
-    - **分支 A：所有僵尸的 `PPID` 都是 `1`（容器内 PID 1 没写孤儿回收循环）**
-      - **验证**：`ps -p 1 -o pid,comm,args`，看到 PID 1 是业务 Go 二进制、Node/Python 进程或 `sh -c`，而不是 `tini`/`dumb-init`。
-      - **根因**：业务子进程（或其派生孙子）变成孤儿过继给了容器 `PID 1`，但业务程序只 `wait` 自己直接 `Start()` 的 `cmd`，从不管天上掉下来的孤儿，导致孤儿死后全部堆积在 PID 1 名下。
-      - **根治**：给容器加上轻量 init（`tini` / `dumb-init`），或在 Worker 宿主管家内启用 `PR_SET_CHILD_SUBREAPER` 并起专职 `SIGCHLD` 回收循环对非受控孤儿兜底 `waitpid(-1, WNOHANG)`（注意与受控任务 `waitid(WNOWAIT)` 隔离，避免偷收正在做精准清理的受控子进程！）。
-    - **分支 B：所有僵尸的 `PPID` 都是 Go Worker 主进程本身（任务并发槽也同步耗尽）**
-      - **验证**：抓 Worker 的 `pprof/goroutine?debug=1`，重点观察对应数量的 goroutine 是否卡死！
-      - **两条经典源码级真凶**：
-        1. **管道读阻塞导致 `cmd.Wait()` 永远进不去**：用了 `cmd.StdoutPipe()` 或给 `cmd.Stdout` 传了自定义 `io.Writer`，子进程已经退出但某个孙子进程继承了 stdout 写端 fd 没关！结果 `io.Copy` 一直等不到 `EOF`，Go 的 `cmd.Wait()` 卡死在等 IO 拷贝 goroutine 结束，根本没走到 `wait4` 收尸——**僵尸进程 + 并发槽卡死同时出现，这是 Go 实战里最经典的组合症状！**
-        2. **错误早退路径漏掉 `cmd.Wait()`**：`cmd.Start()` 成功后，中间遇到 `ctx.Done()`、发消息报错或 panic，直接 `return` 却没进 `defer cmd.Wait()`，不但出僵尸，如果并发槽信号量也在后面释放，并发槽一并永久泄漏。
-      - **验证命令**：查 Worker 打开的 pipe fd 数量 `ls -l /proc/<worker_pid>/fd | grep pipe | wc -l`，再看 `lsof` 里有没有活着的后台孙子进程正攥着同一个 pipe inode！
-    - **分支 C：僵尸挂在常驻 `bwrap` / 中间 shell 进程下**
-      - **验证**：`ps -ef --forest` 查看进程树，发现某常驻复用沙箱内部不断派生短进程但内部没有 reaper。
-      - **根因**：常驻 `bwrap` 复用池里某次调用起了后台孙子进程未清理，或自定义启动脚本没带 `exec` 导致中间 shell 占坑不收尸。
-  - **第 2 层：止血与根治顺序**
-    1. **紧急止血**：僵尸进程本身 `kill -9` 无效！若 `pids.current` 即将打满或并发槽归零，先将该 Worker 实例摘流（停止接收新任务），等待在途健康任务排空后滚动重启该 Pod/Worker（父进程退出，僵尸随之清空）。
-    2. **彻底根治**：
-       - 针对分支 A：引入 `tini` 做 PID 1，且隔离任务统一走独立 PID Namespace（`bwrap --unshare-pid`）。
-       - 针对分支 B：给 `cmd.Start()` 配严格闭环的超时强杀 + `waitid(WNOWAIT)` 清扫同组孙子进程（顺手把攥着 stdout pipe 的孙子一起清掉，让 pipe 立刻吐 `EOF`！）+ `defer` 必达 `Wait()` 和归还并发槽；Go 1.20+ 还可配 `cmd.WaitDelay` 兜底防止孤儿攥住管道无限卡死 `Wait()`。
-       - 加监控告警：采集 `pids.current / pids.max`、僵尸进程数和 Worker 活跃并发槽占比，设阈值提前告警，绝不等到槽全满才发现。
-- **及格线 / 加分 / 红旗**：
-  - **及格线**：会用 `ps` 按 `PPID` 聚合定位谁没收尸，能分清“PID 1 不收孤儿”和“Go Worker 漏调/卡死在 `cmd.Wait()`”两条主线，且明确知道 `kill -9` 杀不死僵尸进程。
-  - **加分**：精准点出 Go 里**“孙子进程继承 stdout/stderr pipe 写端导致 `cmd.Wait()` 永远等不到 `EOF` 而卡死（僵尸+并发槽双耗尽）”**这一高频硬核根因，并提到 `cmd.WaitDelay` 和 `pids.current` 排查。
-  - **红旗**：建议写个 cron 脚本定期 `kill -9` 清理 `<defunct>` 进程（完全不懂 Linux 僵尸原理）。
-
-**Q2.19【排错·L4·安全】某次一次性任务的 `inputs` init 容器解压一个仅 200 字节不到的恶意 `.tar.gz`，瞬间内存飙升近 70 MiB 甚至触发 OOMKilled，如何定位与防御？**
-
-- **排查链路**：
-  - **第 0 步：确认异常特征，破除“200 字节怎么可能 OOM”的直觉盲区**
-    - 看容器终止事件：`kubectl describe pod <pod>` 确认 `inputs` init 容器退出码 `137`、`Reason: OOMKilled`，查看 `dmesg` / cgroup OOM 日志确认触发点正在解压阶段。
-    - 先算压缩比与样本分析：把那份仅 ~178–200 字节的 `.tar.gz` 拉到安全离线环境（绝不直接 `tar -xf`！），用 `gzip -dc sample.tar.gz | wc -c` 看解压后真实字节流大小，再用 `gzip -dc sample.tar.gz | tar -tvf - | head -n 50`（或受限流式检视脚本）看里面的 tar header 结构。
-  - **第 1 层：定位三类“微型 `.tar.gz` 炸内存”根因分支**
-    - **分支 A：超高重复度全零/单字节流炸弹（classic gzip bomb）**
-      - 现象：解压后字节流本身动辄几百 MiB–数 GiB，但解压代码忘了套 `io.LimitReader`，或者把整个解压流 `io.ReadAll` 读进了内存切片。
-    - **分支 B：极深嵌套目录结构 / 海量超小 entry（如 178 字节 `.tar.gz` 实测引发 69 MiB 分配！）**
-      - 现象：解压后总数据量可能并没超过常规上限（例如几 MB），但包里全是重复极高的几千层嵌套目录（`a/a/a/...`）或成千上万个 0 字节文件头（DEFLATE 对重复 512 字节 tar header 压缩比极其恐怖！）。
-      - **为什么瞬间飙到 ~70 MiB**：解压程序如果为了校验、去重、记录回滚路径栈或构建目录树，在内存里保存了所有展开后的超长路径字符串、递归创建深目录触发大量切片/字符串扩容分配（以及 Go `tar.Reader` 处理 PAX 扩展头 / GNU LongName 时把超长路径全读进内存），极小的原始 `.tar.gz` 就能换出几十上百兆的瞬时堆峰值，一脚踹穿给轻量 `inputs` init 容器配的 64 MiB 内存 limit！
-    - **分支 C：PAX 扩展头 / `TypeXHeader` 内存放大**
-      - Go `archive/tar` 读取超大 PAX header 记录时默认直接整块分配进内存 map，如果单个恶意 entry 伪造一个几十 MiB 的压缩 PAX header，还没读到文件正文内存就已经炸了。
-  - **第 2 层：复现验证与纵深防御改造**
-    - **防御 1：解压流入口先套 `io.LimitReader` 双重封顶**：对 `gzip.NewReader` 输出套上严格总字节上限（例如 `maxUncompressedBytes + 1`），一旦读超立刻中止，连后续 tar header 都不给它解析的机会；单条 entry 也设 `maxFileBytes` 与 `maxEntryCount`（防十万个 0 字节文件炸 inode 和回滚表）。
-    - **防御 2：硬卡路径深度与单路径长度上限**：在 Two-Pass 的 Pass 1 就逐条校验 entry 路径——**目录深度 `depth <= 32`**、单路径长度 `<= 4096`（甚至更严如 `<= 512`）、拒绝 PAX 超大头、拒绝一切软链/硬链/特殊节点。在 Agent Platform 的真实防御测试中，加上 **`depth <= 32`** 与流式边界后，这个 **178 字节原本分配 69 MiB** 的恶意 `.tar.gz` 在微秒级、极低固定内存下被直接拒绝！
-    - **防御 3：杜绝 `io.ReadAll`，全程固定缓冲区流式拷贝**：Pass 1 与 Pass 2 全部使用固定大小缓冲区（如 32 KiB）流式读，单次解压的堆内存占用与压缩包内部结构解耦，彻底变成 $O(1)$ 常数级内存（仅随上限受控的回滚路径数线性封顶）。
-    - **防御 4：合理配置 `GOMEMLIMIT` 与回归炸弹用例入 CI**：把该 178 字节样本脱敏构造为回归单测（assert 拒绝报错且 `testing.AllocsPerRun` / `MemStats` 峰值远低于安全线），永防回归。
-- **及格线 / 加分 / 红旗**：
-  - **及格线**：知道小体积 gzip 因重复度极高可膨胀出巨量数据或海量 tar entry，给出 `io.LimitReader` 限总解压字节、限文件数、限单文件大小、严禁 `io.ReadAll` 的流式方案。
-  - **加分**：能指出“超深目录路径 / 超大 PAX 头 / 重复 512B tar header”导致的非正文数据内存放大（给出 `depth <= 32` 拦截 178B 分配 69MB 的硬核实战案例），并把恶意构造样本固化进单测。
-  - **红旗**：只想着“把 `inputs` 容器的 `limits.memory` 从 64MiB 调大到 2GiB 就好了”（治标不治本，攻击者加 50 字节就能再炸穿 2GiB）。
-
----
-
-## 2.5 开放加餐
-
-**Q2.20【开放·L4·架构】如果把当前面向单机/私有 K8s 的 Bubblewrap 沙箱体系，迁移到公有云多租户 SaaS 平台（运行完全不可信的外部用户代码），内核隔离边界该如何演进？**
+**Q7.17【开放·L4·架构】如果把当前面向单机/私有 K8s 的 Bubblewrap 沙箱体系，迁移到公有云多租户 SaaS 平台（运行完全不可信的外部用户代码），内核隔离边界该如何演进？**
 
 - **讨论框架（从共享内核到硬件隔离的演进路线）**：
   1. **先把本质风险讲透：为什么 Bubblewrap + K8s Pod 在公有云陌生人代码场景下不够？**

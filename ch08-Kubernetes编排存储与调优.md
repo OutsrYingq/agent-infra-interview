@@ -1,4 +1,4 @@
-# ch03 · Kubernetes 编排、存储与调优
+# ch08 · Kubernetes 编排、存储与调优
 
 > 覆盖：Control Loop（电平触发 vs 边沿触发）、List-Watch 与手写 REST Watch、Deployment 策略与 RWO 存储卷、PVC/PV 生命周期、ConfigMap/Secret 热更新与 Projected Volume、OCI Image Volume、NetworkPolicy 累加模型与 Pod Security、单写者控制面与 Reconciler、RKE2/k3s 高密调优、密钥零断连轮换与一线故障排错。
 > 简历对应锚点：`Agent Platform`（`lorelum/agent-platform`）基于 RKE2/K8s 的常驻 Worker 与一次性沙箱编排（基座镜像 `950 MiB -> 171 MiB`、单实例独占内存 `560 MiB -> 42–102 MiB`、启动耗时 `-54%`；纯标准库自研 `K8sRESTStore` Watch 客户端；`Recreate` + RWO PVC 休眠/恢复/两阶段清理；单一 Reconciler + `wakeInbox`；`<id>-ipc` 投影卷 make-before-break 热轮换；Ephemeral 累加 NetworkPolicy 校验与无网探针）。
@@ -19,9 +19,11 @@
 
 ---
 
-## 3.1 八股题（Q3.1–Q3.7）
+---
 
-**Q3.1【八股·L2·云原生】K8s Control Loop / Reconciler 的 Level-triggered（电平触发）和 Edge-triggered（边沿触发）本质区别是什么？为什么 K8s 控制器强依赖电平触发？**
+## 8.1 八股基础：Control Loop、List-Watch、存储与网络策略（Q8.1–Q8.7）
+
+**Q8.1【八股·L2·云原生】K8s Control Loop / Reconciler 的 Level-triggered（电平触发）和 Edge-triggered（边沿触发）本质区别是什么？为什么 K8s 控制器强依赖电平触发？**
 
 - **人话版**：边沿触发是“听到敲门声才开门”，漏听一声或者开门中途停电就彻底错过；电平触发是“不管听没听到声音，每次醒来都看一眼门外的目标清单和屋里的现状差多少，缺啥补啥”。K8s 是网络会抖、进程会重启的分布式系统，只有电平触发能保证最终一致。
 - **主线（照这条线讲）**：
@@ -38,9 +40,7 @@
   - 加分：点出 K8s 工程上是“Watch 边沿唤醒降低延迟 + Reconcile 电平幂等对账兜底”的结合，并结合自己项目里的定时器 + 唤醒队列架构举例。
   - 红旗：认为 K8s 是纯轮询没有事件驱动，或者认为 Informer 回调里可以直接安全地做不可重入的增量副作用操作。
 
----
-
-**Q3.2【八股·L3·云原生】K8s 的 List-Watch 机制是怎么工作的？`resourceVersion`、`410 Gone` 和 `allowWatchBookmarks` 各自解决什么问题？**
+**Q8.2【八股·L3·云原生】K8s 的 List-Watch 机制是怎么工作的？`resourceVersion`、`410 Gone` 和 `allowWatchBookmarks` 各自解决什么问题？**
 
 - **人话版**：List-Watch 就是“先拍一张全家福记下时间戳（RV），再拿着时间戳开长连接听广播”。如果广播停太久、时间戳老到被 etcd 清理掉了，APIServer 就会回 `410 Gone` 逼你重新拍全家福；而 Bookmark 是 APIServer 定期发的“空心跳书签”，用来把游标往前推，防止低频变更的资源一直攥着老游标撞上 410。
 - **主线（照这条线讲）**：
@@ -57,9 +57,7 @@
   - 加分：指出 RV 必须当不透明字符串、区分 `RV=""` 与 `RV="0"` 的一致性/性能差异、结合 `allowWatchBookmarks` 解释静默资源为何在 APIServer 周期性断连时撞 410。
   - 红旗：把 `410 Gone` 当普通网络超时带原 RV 死循环重试；或把 `BOOKMARK` 事件当成业务对象写进缓存覆写掉真实数据。
 
----
-
-**Q3.3【八股·L2·云原生】Deployment 的 `RollingUpdate` 和 `Recreate` 策略有什么区别？为什么挂载了 RWO（ReadWriteOnce）PVC 的 Deployment 用 `RollingUpdate` 会出问题？**
+**Q8.3【八股·L2·云原生】Deployment 的 `RollingUpdate` 和 `Recreate` 策略有什么区别？为什么挂载了 RWO（ReadWriteOnce）PVC 的 Deployment 用 `RollingUpdate` 会出问题？**
 
 - **人话版**：`RollingUpdate` 是“先建新房再拆旧房”，追求零中断；`Recreate` 是“先把旧房全拆了再建新房”，接受短暂中断。但 RWO 块存储盘同一时间只能插在一台机器上，如果旧 Pod 没死还攥着盘，新 Pod 被调度到另一台节点就会因为抢不到盘永久卡死，整个滚动升级僵住。
 - **主线（照这条线讲）**：
@@ -76,9 +74,7 @@
   - 加分：补充即使落在同节点也存在应用层单写者文件冲突，区分 RWO 与 RWOP，并提到 `Recreate` 的代价是短暂不可用窗口，需要结合业务容忍度权衡。
   - 红旗：以为把 `RollingUpdate` 的 `ReadinessProbe` 调慢点就能解决，或者混淆 RWO 是“只能单 Pod”而不是“只能单 Node”（单 Pod 是 RWOP）。
 
----
-
-**Q3.4【八股·L2·云原生】PVC 与 PV 的绑定生命周期是怎样的？`ReclaimPolicy: Retain` 下误删 PVC 后数据还在吗，如何安全恢复并重新挂载？**
+**Q8.4【八股·L2·云原生】PVC 与 PV 的绑定生命周期是怎样的？`ReclaimPolicy: Retain` 下误删 PVC 后数据还在吗，如何安全恢复并重新挂载？**
 
 - **人话版**：PVC 像租房合同，PV 是真实房子。正常走完 `Available -> Bound`，退租（删 PVC）时如果策略是 `Delete` 房子直接推平，如果是 `Retain` 房子原封不动保留但门牌贴上 `Released` 封条，新租客进不去——必须管理员手工核验数据后撕掉 PV 上记录着旧租客的 `claimRef` 封条，把房子变回 `Available` 才能重新绑定。
 - **主线（照这条线讲）**：
@@ -98,9 +94,7 @@
   - 加分：点出 `pvc-protection` Finalizer 的保护机制，以及直接置空 `claimRef` 存在“被无关 Pending PVC 抢绑”的竞态隐患，给出预填 `claimRef{namespace, name}` + 指定 `volumeName` 的安全解法。
   - 红旗：以为删了 PVC 只要立刻重建同名 PVC 就会自动连回原来的 `Retain` PV；或以为修改 StorageClass 的 `reclaimPolicy` 能自动生效到历史已创建的 PV 上。
 
----
-
-**Q3.5【八股·L3·云原生】ConfigMap 和 Secret 挂载到 Pod 后的热更新底层原理是什么？为什么使用 `subPath` 会破坏 kubelet 的原子更新，Projected Volume 又是如何规避这个问题的？**
+**Q8.5【八股·L3·云原生】ConfigMap 和 Secret 挂载到 Pod 后的热更新底层原理是什么？为什么使用 `subPath` 会破坏 kubelet 的原子更新，Projected Volume 又是如何规避这个问题的？**
 
 - **人话版**：kubelet 给配置目录做热更新靠的不是“直接覆盖文件”，而是“建个带时间戳的新目录，然后用一个原子软链接 `..data` 一刀切过去”，防止程序读到写了一半的残缺配置。而 `subPath` 是把容器内单个文件直接 bind-mount 死锁到了旧目录里的具体文件 inode 上，后来 `..data` 换了指向，它根本感应不到；用 Projected Volume 整目录投影挂载就能完整吃透原子切换。
 - **主线（照这条线讲）**：
@@ -121,9 +115,7 @@
   - 加分：点出 `rename(2)` 原子性避免多文件配置撕裂、给出用独立目录 + Projected Volume 的替代方案、补上应用侧 `inotify` 盯目录而非单文件的实战踩坑。
   - 红旗：以为 kubelet 是直接 `write()` 覆盖原文件；或者以为把 `subPath` 换成 `subPathExpr` 就能支持热更新（同样不行）。
 
----
-
-**Q3.6【八股·L3·安全】K8s `NetworkPolicy` 的累加放行（Additive）模型怎么理解？为什么写“默认拒绝（Default Deny）”规则时要格外小心空选择器和规则叠加？**
+**Q8.6【八股·L3·安全】K8s `NetworkPolicy` 的累加放行（Additive）模型怎么理解？为什么写“默认拒绝（Default Deny）”规则时要格外小心空选择器和规则叠加？**
 
 - **人话版**：K8s 的 NetworkPolicy 没有“优先级”，也没有“显式拒绝（Deny）”规则，它只有“白名单并集”。只要一个 Pod 被任意一条策略选上，未写明的方向就默认全断；但如果同一个命名空间里还有另一条策略也选到了它并放行了外网，两条策略取并集，外网依然是通的——你不能靠多写一条严格策略去把别人已经放开的口子堵上。
 - **主线（照这条线讲）**：
@@ -143,9 +135,7 @@
   - 加分：指出 CNI 不支持会静默失效、说明无法用一条新策略去撤销另一条策略的放行，并结合准入全量聚合扫描或探针验证举例。
   - 红旗：以为后创建的 `NetworkPolicy` 会覆盖先创建的；或者以为 `NetworkPolicy` 支持类似防火墙的 `action: DENY` 规则排序。
 
----
-
-**Q3.7【八股·L2·安全】面向不可信负载或隔离沙箱的 Pod Security 基线通常包含哪些硬约束？`automountServiceAccountToken: false`、`readOnlyRootFilesystem`、Drop ALL Caps、非 root、`activeDeadlineSeconds` 各自防的是哪类攻击面？**
+**Q8.7【八股·L2·安全】面向不可信负载或隔离沙箱的 Pod Security 基线通常包含哪些硬约束？`automountServiceAccountToken: false`、`readOnlyRootFilesystem`、Drop ALL Caps、非 root、`activeDeadlineSeconds` 各自防的是哪类攻击面？**
 
 - **人话版**：给不可信代码（比如 AI Agent 执行任意命令的沙箱）配 Pod 安全基线，核心思路就一句话：**假设容器里已经被拿了 shell，把能向外提权、横向渗透、持久化落盘、以及赖着不走耗尽资源的每条路都物理焊死**。
 - **主线（照这条线讲）**：
@@ -165,9 +155,9 @@
 
 ---
 
-## 3.2 原理深挖（Q3.8–Q3.13）
+## 8.2 原理深挖：OCI 镜像卷、单写者调度与启动调优（Q8.8–Q8.10）
 
-**Q3.8【原理·L4·云原生】K8s OCI Image Volume（`image:` 只读卷）零拷贝挂载、InitContainer 拷贝到 emptyDir 和把依赖打进胖镜像这三种分发方式底层差异在哪？为什么 Agent Platform 的基座能从 950 MiB 瘦身到 171 MiB、启动耗时降 54%？**
+**Q8.8【原理·L4·云原生】K8s OCI Image Volume（`image:` 只读卷）零拷贝挂载、InitContainer 拷贝到 emptyDir 和把依赖打进胖镜像这三种分发方式底层差异在哪？为什么 Agent Platform 的基座能从 950 MiB 瘦身到 171 MiB、启动耗时降 54%？**
 
 - **人话版**：把所有 Agent 运行时都塞进“胖镜像”，就像为了用一把螺丝刀每次都搬整座五金店；用 `InitContainer` 拷到 `emptyDir` 虽然解耦了镜像，但每次起 Pod 都要做一遍实打实的磁盘拷贝，既慢又把同一份二进制在节点磁盘上复制 N 份；而 OCI Image Volume 直接利用 containerd 的快照挂载机制，把工具镜像的只读层原封不动挂进目标目录，零拷贝、多 Pod 共享 page cache，基座瘦身和启动提速自然就来了。
 - **主线（照这条线讲）**：
@@ -187,28 +177,7 @@
   - 加分：能进一步解释只读层共享 Linux Page Cache 对高密内存的贡献，区分何时适合 OCI Image Volume 何时需要 `init-copy`（只读 vs 写入诉求），并清晰拆解 `950 MiB -> 171 MiB`、内存 `560 -> 42–102 MiB`、启动 `-54%` 各自对应的归因（不把所有功劳瞎归给一个点）。
   - 红旗：说成 OCI Image Volume 支持容器内直接修改写回镜像；或者把内存从 560 MiB 降到 42–102 MiB 全部错误归因于 Image Volume 而忽略了 Central Paseo + 轻量 Go `worker-bridge` 的进程拆解。
 
----
-
-**Q3.9【原理·L4·Go后端】如果因为“零外部依赖”等约束不能用 `client-go` Informer，自己手写 K8s REST List-Watch 客户端，有哪些必须跨过的暗坑？**
-
-- **人话版**：手写 K8s REST Watch 写个能跑通的 demo 只需要 50 行 Go 代码，但放生产跑过一周必踩四个深坑：一小时后 Pod 的 SA Token 过期全线 401、单对象路径不让 Watch 必须切集合路径加 `fieldSelector`、遇到 `410 Gone` 带老游标死循环、以及每 45 分钟 APIServer 正常掐断连接被当成故障触发雪崩或清空好配置。
-- **主线（照这条线讲）**：
-  1. **坑一：Projected ServiceAccount Token 会定时轮换，启动读一次必在 1 小时后 401**。现代 K8s 默认注入的是带过期时间的 Bound Projected Token（默认 TTL 通常 1 小时，kubelet 在约 80% 生命周期时自动通过软链刷新 `/var/run/secrets/kubernetes.io/serviceaccount/token`）。手写客户端如果只在初始化时把 token 读进内存字符串复用，跑不到两小时重连 Watch 就会永久 401。正确做法是每次建连/发请求前（或按短缓存 TTL）重新从磁盘读取最新 token 文件，并用最新 `Authorization: Bearer` 头发起请求。
-  2. **坑二：单对象 GET 路径 vs 集合路径 Watch + `fieldSelector` 的语义割裂**。假设你只关心某一个特定 ConfigMap（比如 `gateway-routes`），全量 List 整个 Namespace 既浪费带宽又需要过宽的 RBAC 列表权限；但如果直接对单对象 URL `/api/v1/namespaces/{ns}/configmaps/{name}?watch=true` 发起 Watch，新版本 K8s 已经弃用或行为受限，而且单对象 GET 拿到的是对象自身 RV。标准安全写法是：**Relist 用单对象 `GET /configmaps/{name}`** 精准拿到最新内容与 RV，而 **Watch 走集合路径 `/configmaps?watch=true&fieldSelector=metadata.name={name}&resourceVersion={rv}&allowWatchBookmarks=true`**，同时把 `DELETED` 事件映射为配置清除或保护性降级。
-  3. **坑三：`410 Gone` 压缩窗口与不透明 RV 的游标清理**。很多手写循环习惯在 `defer` 或重连里始终带着内存里上一次的 `lastRV`。一旦 Watch 返回 HTTP 410 或流内 `{"type":"ERROR","object":{"code":410}}`，如果不断开清空 `lastRV` 直接重连，就会陷入每秒狂刷 APIServer 的 410 死循环。必须专门识别 410 错误，**立即清空本地 RV 游标，执行一次不带 `resourceVersion` 的无条件 Relist**，拿全新快照的 RV 重新进入 Watch，彻底避开 etcd 压缩窗。
-  4. **坑四：45 分钟常规 EOF 的退避重置 + 故障期 Last-Known-Good 降级**。APIServer 会按配置（常见 30–60 分钟）主动关闭健康 Watch 连接，此时 Go 的 `json.Decoder` 会读到干净的 `io.EOF`。如果把 EOF 和真实网络断连混为一谈，退避时间越拉越长，配置热更新延迟会恶化到几分钟；反之，如果是真正连不上 APIServer，绝不能把内存里正在服务的路由表清空！必须做到：**正常跑过一段健康窗口（或收到有效事件/Bookmark）的 EOF 立即重置退避基准**，真出错才走带抖动的指数退避，并且在整个失联修复期间严格保留 **last-known-good** 内存快照继续对外服务。
-- **补充弹药（追问再掏）**：
-  - **项目真实例证**：`Agent Platform` 的零依赖 Go LLM Gateway（`deps_test.go` 守门禁止引入任何第三方模块）里的 `K8sRESTStore` 完整实现了以上四条：每次请求动态重读 projected SA token、单对象 GET relist + 集合路径 `fieldSelector` watch、opaque RV + `allowWatchBookmarks=true`、410 清游标无 RV relist、健康断连退避回基，以及故障期保住 last-known-good 状态，支撑起 5,000 并发 SSE 期间配置热更新零断连。
-  - **HTTP Transport 超时与流式读取暗坑**：Go `http.Client.Timeout` 会作用于整个请求生命周期（包括读取 Response Body），如果给 Watch 客户端设置了 `Timeout: 30s`，长连接每 30 秒必被自己强杀！必须保持 `http.Client.Timeout = 0`，只配 `DialContext` 超时、`TLSHandshakeTimeout`、`ResponseHeaderTimeout`，而流式读超时交给 `context.WithCancel` + 服务端 Bookmark/心跳来驱动；并且注意每条事件读完前别忘了 `resp.Body.Close()` 防 TCP 连接和 goroutine 泄漏。
-  - **TLS 根证书同样可能轮换**：除了 SA token，集群 CA 证书（`ca.crt`）在长周期运行中也可能更新，在重连重建 `http.Transport` 或自定义 `tls.Config` 时最好也能感知根证书重载。
-- **及格线 / 加分 / 红旗**：
-  - 及格线：至少讲清 SA token 动态重读、410 清游标无 RV relist、以及 `http.Client.Timeout` 不能设死/常规 EOF 重连这几个核心工程坑。
-  - 加分：讲透“单对象 GET relist + 集合路径 `fieldSelector` watch”的组合、`allowWatchBookmarks` 防静默资源撞 410、健康断连退避回基与 last-known-good 兜底，并直接挂钩 `K8sRESTStore` 实践。
-  - 红旗：手写 Watch 却给 `http.Client` 设全局 10s Timeout；或者把 SA token 在 `init()` 里读一次存成全局变量；或者连不上 APIServer 时直接清空本地配置让流量全 503。
-
----
-
-**Q3.10【原理·L4·架构】为什么工作区控制面必须坚持“单写者控制面 + 单一 Reconciler”，而不是让多个控制器或 API Handler 并发去改同一个 Pod/Deployment？叠加定向唤醒（`wakeInbox`）是怎么在不引入竞态的前提下消除 60 秒轮询延迟的？**
+**Q8.9【原理·L4·架构】为什么工作区控制面必须坚持“单写者控制面 + 单一 Reconciler”，而不是让多个控制器或 API Handler 并发去改同一个 Pod/Deployment？叠加定向唤醒（`wakeInbox`）是怎么在不引入竞态的前提下消除 60 秒轮询延迟的？**
 
 - **人话版**：管一个工作区就像管一台手术，如果主刀医生（API Handler）、护士长（定时巡检）和麻醉师（故障恢复）互相不打招呼同时去拧同一个阀门，前脚刚把工作区缩容休眠，后脚巡检拿着 2 秒前的旧快照又把它拉起来了。把所有 K8s 变更收口到“单写者控制面 + 单一 Reconciler + 实例级细粒度锁”，再配一个只管敲门不管传参的 `wakeInbox`，就能做到既绝不打架又毫秒级响应。
 - **主线（照这条线讲）**：
@@ -230,48 +199,7 @@
   - 加分：讲透“先释放实例锁再投递 `wakeInbox`”防止 `tryLock` 扑空的细节、API `wait` vs Reconciler `tryLock` 的分工，以及非阻塞去重唤醒避免反压主线程。
   - 红旗：觉得把 Reconciler 周期从 60s 调成 1s 就能代替唤醒机制（会把 APIServer 和 DB 打爆）；或者在持有实例锁期间同步塞入唤醒队列并等待 Reconciler 完成（直接死锁）。
 
----
-
-**Q3.11【原理·L4·平台】在有状态 Agent 工作区做“休眠（Scale to 0）—恢复（Resume）—彻底清理（Purge）”全生命周期时，如何从机制上杜绝“卷丢了自动建空卷覆盖原数据”和“并发/漂移下的误删事故”？**
-
-- **人话版**：有状态工作区最可怕的两种事故，一种是“数据盘明明丢了，恢复代码却太勤快，顺手建了个同名空盘让用户以为数据全没了（还把排查现场毁了）”，另一种是“删资源时只按名字删，结果名字被复用或漂移，一刀把别人正在跑的盘给剁了”。解法靠三条铁律：**创建与恢复物理分道、删前两阶段验明正身、销毁状态先落盘兜底补尾**。
-- **主线（照这条线讲）**：
-  1. **防自动建空卷：`Provision`（新建）与 `Resume`（恢复）代码路径与权限严隔离**。很多平台喜欢用一个大而全的 `EnsureWorkspace()` 函数同时处理新建和恢复，发现 PVC 不存在就 `CreatePVC`。一旦底层 PVC 因运维误操作或集群异常丢失，用户点“恢复”，`EnsureWorkspace` 就会静默建一个崭新的空 PVC 挂上去，不仅掩盖了严重数据故障，还可能让用户往空盘写入新数据覆盖掉可恢复的业务状态。正确做法是**彻底拆离 `Provision` 和 `Resume`**：`Resume` 路径里压根不持有创建 PVC 和签发新身份凭据的能力，它只做只读核验（目标 PVC 必须存在且状态正常、关键 Spec 无非法漂移、升级时校验能力版本禁止静默降级），缺卷立刻硬阻断报错并告警。
-  2. **防休眠幽灵复活：`Release` 必须遵守硬顺序**。休眠动作严格执行 `IPC Unregister（置 tombstone 断运维通道防复活） -> SQLite ConditionalRelease CAS（把期望态原子改为 released） -> K8s Deployment Scale 0`。如果顺序反过来先 Scale 0 再改 DB，中间只要碰上 Reconciler 巡检或延迟回调，就会立刻把副本数修回 1。
-  3. **防误删他人/漂移资源：`Purge`（彻底清理）采用“两阶段归属核验 + 瞬态 `deleting` 幂等补尾”**。
-     - **第一阶段（全量 Get 验身）**：删除 Deployment、PVC、Secret 等关联资源前，绝不直接按拼出来的名字盲目 `Delete`！必须先全部 `Get` 一遍，逐个强校验三个不可伪造的归属标签：`managed-by`、`container-id`、`worker` 是否与待删工作区完全一致。只要任意一个资源标签对不上（比如手工重建过或存在命名碰撞），立即中止清理并告警，拒绝越界删除。
-     - **第二阶段（瞬态落库 + 幂等删除）**：先把 SQLite 状态原子推进到瞬态 `deleting`（防止用户此时并发触发 Resume 或配置下发），再按顺序删 K8s 资源；中途哪怕控制面崩溃、网络中断导致删了一半，重启后 Reconciler 看到 `deleting` 状态可以安全幂等地把剩余资源补删干净（`404 NotFound` 视为已删），直到全清完才落终态或清理记录。
-- **补充弹药（追问再掏）**：
-  - **项目真实例证**：这整套机制都直接来自 `Agent Platform` 的真实生产设计——`Provision` vs `Resume` 严格隔离、升级校验能力版本禁止静默降级、`Release` 硬顺序 `IPC Unregister -> ConditionalRelease CAS -> Scale 0`、`Purge` 先全量 Get 验 `managed-by`/`container-id`/`worker` 三标签再 Delete 并走 `deleting` 瞬态幂等补尾。
-  - **为什么 `IPC Unregister` 要置 `tombstone`？** 休眠过程中旧的常驻 Worker 在收到 `SIGTERM` 到彻底退出之间可能还有几秒存活窗口，如果它的密钥轮换/断线重连协程刚好触发重连，没有 `tombstone` 标记就可能把刚注销的旧实例重新注册回控制面内存路由表里变成僵尸连接。
-  - **K8s OwnerReferences 能不能替代两阶段标签校验？** 不能完全替代：首先跨命名空间或跨集群级资源不能设 OwnerReference；其次如果希望休眠（删 Deployment 或 Scale 0）甚至重建 Deployment 时 **PVC 绝对不能被级联误删**，就不能轻易把 PVC 的 OwnerReference 挂到 Deployment 上；用显式归属三标签 + 两阶段核验可控性高得多。
-- **及格线 / 加分 / 红旗**：
-  - 及格线：讲清为什么新建与恢复不能复用同一套 `CreateIfNotExists` 逻辑，以及删除前要校验标签归属、引入 `deleting` 中间态保证可重试。
-  - 加分：准确列出 `Release` 三步硬顺序及倒序后果、解释 `tombstone` 防休眠窗口期连接复活、说明为何不能盲目依赖 K8s OwnerReference 级联删 PVC。
-  - 红旗：主张写一个通用 `EnsureAll` 函数自动补齐所有缺失 PVC；或者按名字直接 `Delete` 不做 Get 标签核验；或者删完 K8s 资源才把 DB 改成 `deleting`。
-
----
-
-**Q3.12【原理·L3·安全】为什么一次性沙箱 Pod 准入前检查网络隔离时，不能只验证“命名空间里存在一条 default-deny `NetworkPolicy`”，而必须全量扫描该命名空间下所有匹配目标 Pod 的策略，甚至再补一个无网探针 Pod？**
-
-- **人话版**：只查“有没有一条 default-deny 策略”，就像只查大门上挂没挂锁，却不看旁边是不是有人新砸了三扇没上锁的窗户，也不试一下锁芯是不是塑料假的。K8s 的 NetworkPolicy 是并集叠加模型，而且 CNI 没生效时策略压根是张废纸，所以必须“静态全量算并集 + 动态探针实测”双管齐下。
-- **主线（照这条线讲）**：
-  1. **静态误判一：累加（Additive）放行让单条 Default-Deny 形同虚设**。假设命名空间里确实有你部署的 `default-deny-all` 策略，但平台其他团队、Helm Chart 或某次排障临时往同一个命名空间里塞了一条 `podSelector: {}` 且放行 `egress: [{}]` 或放行某个大网段（如 `0.0.0.0/0`）的策略。按照 K8s 并集语义，两条策略叠加后你的沙箱 Pod 依然畅通无阻。如果准入只查“存在 default-deny”，就会在完全暴露的情况下误判为安全放行。
-  2. **静态误判二：语义边界与选择器匹配容易漏算**。策略里的 `podSelector` 可能是标签集合匹配（`matchLabels` / `matchExpressions`），`policyTypes` 可能漏写了 `Egress`，或者某些放行规则只允许到特定 CIDR/Namespace 但意外囊括了内网管理面（如控制面端口、metadata IP、云内网）。因此准入校验必须拉取命名空间**全部** `NetworkPolicy`，代入待创建沙箱 Pod 的完整 Labels 集合逐条求值：先确认至少一条策略有效覆盖了 `Egress` 隔离，再把所有命中该 Pod 的策略做并集展开，确保最终允许集合严格落在预期白名单（例如空集或仅允许受控网关 IP:Port）之内。
-  3. **动态盲区：API 层面策略全对，不代表内核/CNI 真拦住了流量**。常见生产翻车包括：集群 CNI（如简单 Flannel）压根不实现 NetworkPolicy 控制器；Calico/Cilium 的节点 DaemonSet（`calico-node` / `cilium-agent`）挂了或 iptables/eBPF 规则同步卡死；或者某些云厂商集群没开启 NetworkPolicy 开关。APIServer 会照常接受并存储 `NetworkPolicy` YAML，静态扫描 100% 绿灯，但数据面裸奔。
-  4. **无网探针 Pod（Runtime Network Probe）兜底闭环**：在集群接入初始化或关键周期检查时，往该沙箱命名空间起一个带同样沙箱标签的极轻探针 Pod，主动尝试连接外部/内网禁止端点（如外网不可达测试端口或受保护控制面探测地址），**必须验证连接确实被丢包/超时拒绝（fail-closed）**，才能给该命名空间发放沙箱准入通行证。
-- **补充弹药（追问再掏）**：
-  - **项目真实例证**：`Agent Platform` 的一次性任务（Ephemeral）执行引擎正是用这套双层机制守住沙箱边界：准入前累加核验命名空间下全部匹配 `NetworkPolicy` 确认 default-deny 未被旁路策略打穿，并辅以无网探针 Pod 实测 CNI 真实拦截能力，防止“配置看起来安全、实际全网裸奔”的静默失效。
-  - **注意区分“DNS 解析失败”与“直连 IP 被拒”**：写无网探针时，不要只测 `curl https://example.com` 失败就以为断网了——有可能只是 DNS 被拦了但直连 IP（比如打内网某服务的 IP:Port）依然能通！探针必须直接测 TCP/UDP 原始 IP 建连（以及云元数据地址 `169.254.169.254` 等高危目标），且超时时间要设短可控。
-  - **命名空间隔离最佳实践**：为了降低静态扫描复杂度和被无关业务策略误伤的概率，不可信沙箱最好独占独立 Namespace，并通过 RBAC 严格限制普通用户往该 Namespace 写 `NetworkPolicy`。
-- **及格线 / 加分 / 红旗**：
-  - 及格线：指出并集累加模型下其他策略可能打穿 default-deny，以及 CNI 不支持/故障会导致静态策略失效，说明需要全量扫描 + 实际连通性验证。
-  - 加分：点出探针不能只靠域名测试而要测直连 IP、明确准入需要把目标 Pod 的完整 Labels 代入全部策略做并集校验、并提出独占 Namespace + RBAC 管控的治理建议。
-  - 红旗：认为查到命名空间里有 `default-deny` 对象就 100% 安全；或者把探针做成访问一个真会挂的公网域名，公网波动反而导致误判“隔离成功”。
-
----
-
-**Q3.13【原理·L3·云原生】RKE2 和 k3s 这类轻量化 K8s 发行版在架构上有什么差异？在做高密 Agent Pod 部署时，怎么拆解并优化 Pod 从创建到 Ready 的全链路耗时？**
+**Q8.10【原理·L3·云原生】RKE2 和 k3s 这类轻量化 K8s 发行版在架构上有什么差异？在做高密 Agent Pod 部署时，怎么拆解并优化 Pod 从创建到 Ready 的全链路耗时？**
 
 - **人话版**：k3s 是为边缘和极低资源极致瘦身的单二进制发行版（默认嵌入 SQLite、打包常用组件进一个进程），而 RKE2 是面向生产安全合规的“企业级轻量化”（保留静态 Pod 跑控制面、原生内置 etcd、默认启用强安全基线与 FIPS/CIS 友好配置）。优化高密 Pod 启动耗时，必须沿着 `调度 -> 拉镜像 -> 卷挂载 -> 沙箱与容器初始化 -> 探针就绪` 五段逐个掐表，通常大头都死在镜像体积、RWO 卷挂载和冗余 InitContainer 上。
 - **主线（照这条线讲）**：
@@ -296,9 +224,9 @@
 
 ---
 
-## 3.3 品味与判断（Q3.14–Q3.16）
+## 8.3 选型品味、热轮换实战与多集群演进（Q8.11–Q8.15）
 
-**Q3.14【品味·L4·架构】在自托管 Agent 平台里管理每个用户的持久化工作区，应该用原生 Deployment + PVC、StatefulSet，还是自己写自定义 CRD + Operator？怎么权衡？**
+**Q8.11【品味·L4·架构】在自托管 Agent 平台里管理每个用户的持久化工作区，应该用原生 Deployment + PVC、StatefulSet，还是自己写自定义 CRD + Operator？怎么权衡？**
 
 > 场景白话：每个用户的工作区是一个独立有状态的常驻容器（带独立数据盘、独立模型配置、独立镜像版本、能单独休眠归零也能单独升级），不是那种“一模一样扩 10 个副本凑成一个分布式集群”的中间件。选型一旦选错，后面改起来极其痛苦。
 
@@ -324,9 +252,7 @@
   - 加分：点出“单副本 StatefulSet 受限于 `volumeClaimTemplates` 不可变”、“已有业务 DB 时强上 CRD 会制造双真源同步地狱”、以及相比裸 Pod 保留 Deployment 的自愈价值。
   - 红旗：一听到“有状态”就条件反射喊必须用 StatefulSet；或者觉得做平台不写个 CRD Operator 就显得不够云原生高级。
 
----
-
-**Q3.15【品味·L4·架构】面向中小规模团队的自托管控制面，单副本部署够用吗？要不要为了所谓的“高可用”硬上多副本 + Leader Election？收益和隐性代价怎么算？**
+**Q8.12【品味·L4·架构】面向中小规模团队的自托管控制面，单副本部署够用吗？要不要为了所谓的“高可用”硬上多副本 + Leader Election？收益和隐性代价怎么算？**
 
 > 场景白话：控制面平时只负责“建工作区、改配置、发休眠、做 60s 巡检”，数据面（已经跑起来的 Worker 和独立 LLM Gateway）并不因为控制面重启 5 秒就断网。这时候架构评审上有人提出“单副本有单点故障，必须上 3 副本 + K8s Lease Leader Election + 外置 PostgreSQL”，你怎么回怼或权衡？
 
@@ -352,9 +278,7 @@
   - 加分：提出 Leader Election 切主瞬间的 Fencing Token 难题、给出清晰的演进量化边界（何时留单副本、何时迁 PG/分片），并指出单副本高可靠的核心在于**崩溃可恢复的状态机设计**和 `Recreate` 优雅关停。
   - 红旗：教条式回答“生产环境绝不能单副本，必须至少 3 副本”；或者完全忽略 SQLite 在多副本挂载下的锁崩溃问题。
 
----
-
-**Q3.16【品味·L3·平台】集群中检测到了脱离控制面账本的“孤儿 K8s 资源”（Deployment / PVC / Secret），Reconciler 应该自动垃圾回收（GC）还是仅打标审计？**
+**Q8.13【品味·L3·平台】集群中检测到了脱离控制面账本的“孤儿 K8s 资源”（Deployment / PVC / Secret），Reconciler 应该自动垃圾回收（GC）还是仅打标审计？**
 
 > 场景白话：控制面 Reconciler 每 60 秒扫一遍集群里带有 `managed-by=agent-platform` 的资源，结果发现有个 Deployment 和一块装着用户代码数据的 PVC，在 SQLite 数据库里压根查不到记录。此时自动顺手删掉最省事，还是千万不能删、只能打标签报警？
 
@@ -378,11 +302,7 @@
   - 加分：区分“精准补偿/deleting 补尾”与“无主孤儿审计”，给出“打标 `orphan=true` + 分级治理 + 比例熔断器 + 宽限期 + Delete Preconditions UID 校验”的完整生产方案。
   - 红旗：觉得“既然叫 Reconciler 就必须把一切多余资源删干净才叫强一致”；完全没想到 DB 备份回滚或 Bug 会触发雪崩级误删。
 
----
-
-## 3.4 工程实战与场景排错（Q3.17–Q3.19）
-
-**Q3.17【实战·L4·云原生】请设计一套面向多租户/多实例常驻 Worker 的 K8s 密钥热轮换方案：要求控制面更新 Secret 后，运行中的连接做到零断连平滑切换（make-before-break），并且不把旧凭据或未就绪连接误切为主链路。**
+**Q8.14【实战·L4·云原生】请设计一套面向多租户/多实例常驻 Worker 的 K8s 密钥热轮换方案：要求控制面更新 Secret 后，运行中的连接做到零断连平滑切换（make-before-break），并且不把旧凭据或未就绪连接误切为主链路。**
 
 > 场景白话：控制面和每个常驻 Worker 之间有一条常驻运维长连接（例如 TCP NDJSON 通道），靠共享密钥认证。安全合规或日常维护要求定期轮换密钥，既不能重启 Worker Pod（会打断用户正在跑的 Agent 任务），也不能粗暴“先改密码再断连重连”（会造成几十秒业务黑洞，且 kubelet 同步 Secret 到 Pod 磁盘需要十几秒到一分钟，控制面和 Worker 看到新密钥的时刻天然不同步）。
 
@@ -411,78 +331,7 @@
   - 加分：引入连接代数 `gen` 防止旧连接关闭回调误伤新连接、引入 `tombstone` 防止休眠窗口重连复活、说明 `context.AfterFunc` 写超时立即 `detach` 防半帧撕裂（完整还原 `Agent Platform` 的 Go-TS `frameEngine` + `<id>-ipc` 实践）。
   - 红旗：更新 Secret 后直接 `kubectl rollout restart` 重启 Pod 算“热轮换”；或者收到文件变更就先 `conn.Close()` 再重连；或者用 `subPath` 挂载单文件以为能热更新。
 
----
-
-**Q3.18【排错·L3·云原生】线上更新一个挂载了 RWO 数据盘的常驻 Worker Deployment 后，新 Pod 长期卡在 `ContainerCreating`，Events 报 `Multi-Attach error for volume "pvc-xxx" Volume is already exclusively attached to one node and can't be attached to another`，同时旧 Pod 处于 `Terminating` 迟迟不退出。怎么快速定位与止血？**
-
-- **故障现象**：更新 Deployment 镜像后，旧 Pod 停在 `Terminating` 超时不动，新 Pod 被调度到另一节点并卡死在 `ContainerCreating`，`kubectl describe pod <new-pod>` 报 `Multi-Attach error for volume "pvc-xxx"`。
-
-- **排查链路**：
-  - **第 0 步（先定性并看两个核心对象状态）**：
-    - 执行 `kubectl get pod -o wide` 确认新旧 Pod 是否落在不同节点、旧 Pod 卡在 `Terminating` 多久；
-    - 执行 `kubectl get deployment <name> -o jsonpath='{.spec.strategy}'` 检查发布策略（是不是错配成了 `RollingUpdate` 而非 `Recreate`！）；
-    - 执行 `kubectl get volumeattachment | grep <pv-name>` 查底层 CSI 当前究竟把卷附着（Attached）在哪个节点、是否卡在 `DeletionTimestamp` 等待 Detach。
-  - **第 1 层（查旧 Pod 为什么 `Terminating` 退不掉 — 最常见根因）**：
-    - 执行 `kubectl describe pod <old-pod>` 看 Events 和 `Finalizers`，再看容器日志 `kubectl logs <old-pod> --previous` 或当前日志。
-    - **判据与分支**：
-      1. *进程不处理 `SIGTERM`（常见 PID 1 吞信号、shell 脚本起子进程未 `exec`、或死锁在长轮询/等待 I/O）*：旧 Pod 必须硬等完 `terminationGracePeriodSeconds`（如果被设成了 300s 甚至更长就会卡几分钟）才吃 `SIGKILL`。
-      2. *容器进程卡在内核不可中断睡眠态 `D`（Uninterruptible Sleep）*：登录旧节点 `ps aux | grep <pid>` 查进程状态为 `D`（常见底层 NFS/块存储链路卡顿或内核 Bug），此时连 `SIGKILL` 都杀不死，kubelet 无法卸载挂载点，VolumeAttachment 永远不释放。
-      3. *旧节点本身 `NotReady` / 失联*：节点宕机断网，kubelet 没法回报 Pod 已死，K8s 出于防脑裂不敢单方面从活节点强制摘盘（默认等 6 分钟 Force Detach 窗口，前提是确认旧节点真不可达或 CSI 支持）。
-      4. *Pod 挂了自定义 Finalizer 未清理*：卡在第三方控制器没移除 Finalizer。
-  - **第 2 层（查 CSI VolumeAttachment 为什么没 Detach）**：
-    - 如果旧 Pod 实际上已经彻底消失，但新 Pod 仍报 `Multi-Attach`，查 `kubectl describe volumeattachment <va-name>` 和 CSI Controller / 节点 `csi-nodeplugin` 日志：可能是云厂商 OpenAPI 限流、节点 `umount` 报 `target is busy`（宿主机残留进程或残留挂载命名空间占着目录）。
-  - **止血顺序（先保数据绝对安全，严禁一上来就 `--force --grace-period=0`！）**：
-    1. **严禁直接无脑 `kubectl delete pod <old-pod> --force --grace-period=0`**：当旧节点还活着且旧容器进程还在往 RWO 盘写数据时，强制从 APIServer 抹掉 Pod 对象并不会杀死节点上的真实进程！一旦触发强行 Detach/Attach 到新节点，双节点并发写同一块块存储文件系统（ext4/xfs）会**瞬间把文件系统元数据写烂丢光数据**！
-    2. **安全止血路径**：
-       - 若旧节点在线：先检查旧容器业务是否安全停写，登录旧节点（或通过诊断工具）确认旧容器进程已真正终止且 `mount | grep <pv>` 已卸载；若只是 `terminationGracePeriodSeconds` 过长且确认无写盘，发 `SIGKILL` 结束容器主进程，kubelet 会立刻走完正常清理并自动触发安全 Detach，新 Pod 几秒内自动挂盘启动。
-       - 若旧节点已彻底死机断电（物理确认已下电/隔离网络，不可能再写盘）：再删除旧节点/清理旧 Pod 与卡死的 `VolumeAttachment`，让 CSI 接管重新 Attach 到新节点。
-  - **根治措施**：
-    1. 挂载 RWO PVC 的单副本 Deployment **强制改用 `strategy.type: Recreate`**（若 K8s 1.27+ 且 CSI 支持，叠加 `ReadWriteOncePod` 访问模式）。
-    2. 修复容器内 PID 1 信号处理（用 `tini` / `dumb-init` 或 Go 主进程正确捕获 `SIGTERM` + 优雅排空 + 设合理的 `terminationGracePeriodSeconds`，例如 30s），杜绝进程死扛不退出。
-    3. 对于有状态的持久化目录，必要时加节点亲和性（软亲和优先调度回原节点，减少跨节点 Detach/Attach 耗时）。
-
-- **及格线 / 加分 / 红旗**：
-  - 及格线：能查 Deployment 策略（`RollingUpdate` vs `Recreate`）、查旧 Pod `Terminating` 原因（`SIGTERM` 未处理/节点失联）以及 `VolumeAttachment` 状态，给出先确保旧进程退出再恢复的方案。
-  - 加分：严厉警告为什么**不能在旧节点仍存活时直接 `--force --grace-period=0` 删 Pod**（会导致双节点同时写同一 ext4/xfs 块设备直接毁盘），并给出查 `D` 态进程、`mount` 占用与 `tini`/优雅关停的完整闭环。
-  - 红旗：止血第一步就张口来“直接 `kubectl delete pod --force --grace-period=0` 删掉旧 Pod 就好了”——这是运维面试里的直接红牌项。
-
----
-
-**Q3.19【排错·L3·平台】控制面对一个常驻工作区执行休眠（Release）操作，日志显示 `Scale to 0` 返回成功，Pod 也确实销毁了，但不到一分钟，Deployment 的 `replicas` 又莫名其妙被拉回 `1`，Pod 自己重新拉了起来。请给出完整排查链路与根因。**
-
-- **故障现象**：调用休眠接口返回 200，K8s Deployment 确实经历过 `replicas: 1 -> 0` 且 Pod 终止；大约 10–60 秒后，Deployment `replicas` 自动变回 `1`，新 Pod 被重建拉起。
-
-- **排查链路**：
-  - **第 0 步（精准捉凶：谁改了 Deployment 的 `replicas`？）**：
-    - 立刻查看 Deployment 的 `managedFields`：`kubectl get deploy <name> -o yaml` 盯紧 `metadata.managedFields` 里修改 `spec.replicas` 的 `manager`（字段管理器名）和 `time` 时间戳；
-    - 如果集群开了 APIServer Audit Log，按 `objectRef.name=<deploy>` + `verb in (patch, update)` 直接拉出把 `replicas` 改成 1 的真实调用者（User/ServiceAccount、SourceIP、UserAgent）。
-    - **判据**：第一时间把“外部组件改的”和“自家控制面改的”一刀切开！
-  - **第 1 层（分支 A：外部声明式组件反向覆盖）**：
-    - 若 `manager` 是 `argocd-application-controller` / `flux` / `kustomize-controller` / `helm`：说明该工作区 Deployment 被纳入了 GitOps 自动同步（Self-Heal），Git 仓库里写死了 `replicas: 1`，控制面手工 Scale 0 在下一个同步周期立刻被 GitOps 覆写回来。
-    - 若 `manager` 是 `kube-controller-manager`（HPA）或 `keda-operator`：检查命名空间下有没有针对该 Deployment 的 HPA（`minReplicas: 1`）或 ScaledObject，HPA 不会允许副本低于 `minReplicas`。
-  - **第 2 层（分支 B：自家控制面 Reconciler 反向“纠偏” — 结合 60 秒周期的高度特征）**：
-    - 注意题干关键时间特征：“**不到一分钟**”，正好吻合控制面 Reconciler 60 秒周期补偿循环！
-    - 查控制面数据库（如 SQLite）里该工作区当前的期望状态字段 `status` / `desired_state`，同时拉控制面日志 grep 该工作区 `container_id`。
-    - **典型根因 1（休眠顺序写反导致的竞态/半失败）**：Release 代码先调了 K8s `Scale(0)`，后改 DB 状态为 `released`——如果改 DB 这一步因并发锁/CAS 条件不满足/网络超时/进程重启失败，DB 里依然停在 `running`，下一个 60s Reconciler 醒来看到“DB 期望 `running`，K8s 实际 `0`”，就会忠实地执行电平纠偏把它拉回 `1`！
-    - **典型根因 2（缺少实例锁导致的并发读旧快照覆盖）**：Reconciler 在休眠开始前 200ms 已经从 DB 读出了 `status=running` 的快照（未持实例锁），此时 API 完成休眠把 DB 改成 `released` 并 Scale 0，紧接着 Reconciler 拿着手里的旧快照把 K8s `Scale(1)` 写回去了。
-    - **典型根因 3（多副本控制面或残留旧进程脑裂 / 僵尸重连触发唤醒）**：集群里意外跑了两个控制面实例（如部署时用了 `RollingUpdate` 导致新旧控制面共存），或者 Worker 退出前通过旧运维通道发心跳/回调错误地把状态翻回 `running`（缺少 `Unregister` `tombstone` 保护）。
-  - **止血与根治顺序**：
-    1. **止血**：先确认真相（DB 状态 vs K8s 状态）；若是外部 GitOps/HPA 误管，立刻解绑或加 `ignoreDifferences`；若是控制面 DB 状态未推进，通过受控运维入口把 DB 期望态修正为 `released` 并触发一次同步。
-    2. **根治**（对照 `Agent Platform` 生产级铁律）：
-       - 强制 `Release` 硬顺序：**`IPC Unregister（置 tombstone） -> SQLite ConditionalRelease CAS（先把 DB 原子改成 released） -> K8s Scale 0`**，DB 没改成功绝不碰 K8s。
-       - API 写路径与 Reconciler 共享实例级细粒度锁（API `wait`，Reconciler `tryLock`），且 Reconciler 拿到锁后**必须在锁内重新读 DB 最新状态**再做决策，严禁拿锁外旧快照调 K8s。
-       - 控制面自身坚持单写者（`Recreate`），隔离外部 GitOps 对动态工作区资源的管理范围。
-
-- **及格线 / 加分 / 红旗**：
-  - 及格线：知道先通过 `managedFields` / Audit Log 定位是谁把 `replicas` 改回 1，并能想到两类核心嫌疑人：外部控制器（HPA/GitOps）和自家 Reconciler 与 DB 状态不一致。
-  - 加分：敏锐捕捉到“不到一分钟”对应 60s Reconciler 周期，精准推导出 `Scale 0` 与 `DB CAS` 倒序竞态、无实例锁的锁外旧快照覆盖，以及 `IPC Unregister` 缺 `tombstone` 三类深水根因，并给出 `Unregister -> CAS -> Scale 0` 的铁律。
-  - 红旗：不查 `managedFields`/日志，瞎猜“是不是 K8s Deployment 自己坏了自动把 0 改成 1”（K8s Deployment Controller 绝不会擅自修改 `spec.replicas`）。
-
----
-
-## 3.5 开放加餐（Q3.20）
-
-**Q3.20【开放·L5·架构】假设当前的 Agent 平台从单集群 RKE2 + 单副本控制面，演进到多集群、多地域、支持突发潮汐算力的弹性调度平台，你会先动哪三层？每层怎么保证不把现有简单性和强一致性玩坏？**
+**Q8.15【开放·L5·架构】假设当前的 Agent 平台从单集群 RKE2 + 单副本控制面，演进到多集群、多地域、支持突发潮汐算力的弹性调度平台，你会先动哪三层？每层怎么保证不把现有简单性和强一致性玩坏？**
 
 > 场景白话：这题不是考你背多集群全家桶（Karmada/Istio/Cilium ClusterMesh），而是考你能不能把单集群里最值钱的几条设计哲学——“单一写者收敛”“数据面与控制面解耦”“强安全隔离”——无损扩展到多集群，而不是一口气引入十个中间件把系统改瘫。
 
