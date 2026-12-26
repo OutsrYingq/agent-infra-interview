@@ -30,13 +30,13 @@
 
 ### 二、Code Review 排雷与 Agent 工程场景（`ch05–ch06` · 34 题）
 
-- **[ch05 · 现场 Code Review 与 AI 代码排雷](./ch05-2026新题型-现场CodeReview与AI代码排雷.md)**（12 题）— 12 段含隐蔽缺陷的 Go / Python / Agent 代码（`select` 双就绪死锁、SSE 反代缓冲与伪造头、`sync.Pool` 串号覆写、先缩容后改库竞态、超时强杀漏杀孙进程、PG 丢更新与无 `SAVEPOINT` 毒化事务、FastAPI `BaseHTTPMiddleware` 破坏流式、提交前发通知、时序侧信道与原地改日志、Agent 死循环与击穿缓存、环境变量泄密与路径穿越、SSRF 302 跳转泄密）。
-- **[ch06 · AI Agent 工程核心与务实场景设计](./ch06-AI-Agent工程核心与初创务实场景设计.md)**（22 题）— `6.1` 14 道 Agent 工程与大模型推理常识（Agent vs Workflow、死循环治理、Context 压缩、大规模工具路由、Agentic RAG vs 代码检索、多智能体边界、Evals/Trace、KV Cache/Prefix Caching/TTFT/PagedAttention、MCP 安全与 HITL）+ `6.2` 8 道务实场景设计（3 周上线云端 Agent 沙箱、1 周降本提速、团队 AI Coding 工程规范、内部系统接 MCP、长任务断点续跑与接管、轻量回归 Eval、单体 SQLite 扩容拆分、防审批疲劳设计）。
+- **[ch05 · 现场 Code Review 与 AI 代码排雷](./ch05-现场CodeReview与AI代码排雷.md)**（12 题）— 12 段含隐蔽缺陷的 Go / Python / Agent 代码（`select` 双就绪死锁、SSE 反代缓冲与伪造头、`sync.Pool` 串号覆写、先缩容后改库竞态、超时强杀漏杀孙进程、PG 丢更新与无 `SAVEPOINT` 毒化事务、FastAPI `BaseHTTPMiddleware` 破坏流式、提交前发通知、时序侧信道与原地改日志、Agent 死循环与击穿缓存、环境变量泄密与路径穿越、SSRF 302 跳转泄密）。
+- **[ch06 · AI Agent 工程核心与务实场景设计](./ch06-AI-Agent工程核心与务实场景设计.md)**（22 题）— `6.1` 14 道 Agent 工程与大模型推理常识（Agent vs Workflow、死循环治理、Context 压缩、大规模工具路由、Agentic RAG vs 代码检索、多智能体边界、Evals/Trace、KV Cache/Prefix Caching/TTFT/PagedAttention、MCP 安全与 HITL）+ `6.2` 8 道务实场景设计（3 周上线云端 Agent 沙箱、1 周降本提速、团队 AI Coding 工程规范、内部系统接 MCP、长任务断点续跑与接管、轻量回归 Eval、单体 SQLite 扩容拆分、防审批疲劳设计）。
 
 ### 三、后端底线八股与高频工程手撕（`ch07–ch08` · 36 题）
 
-- **[ch07 · 后端与云原生一面底线八股精选](./ch07-中厂一面底线八股精选.md)**（26 题）— Go 6 题（内存分配、Slice、Map/SwissTable、GMP/netpoller、GC、Channel）+ 计网/OS 5 题（TCP 挥手与状态、HTTP 演进、SSE/WS/长轮询、`epoll`、进程线程协程）+ 数据库/PG 5 题（B+ 树、索引失效、PG vs MySQL MVCC、悲观锁 vs 乐观锁、SQLite WAL）+ Redis/Kafka 4 题（缓存三大问题、双写一致、分布式锁、Kafka 不丢失）+ 云原生/安全/前端 6 题（Namespace/Cgroup、RWO PVC、Secret 热更、TLS 1.3 mTLS、纯 ASGI 中间件、前端 SSE 流式消费）。
-- **[ch08 · 高频并发工程与算法手撕精选](./ch08-中厂与初创高频工程手撕精选.md)**（10 题，全部 10 份 Go 代码均通过 `go vet`/`go build`）— 6 道并发工程题（Worker Pool、并发安全 + TTL LRU Cache、令牌桶限流器、带退避重试的批量调用器、防 OOM 流式 SSE 解析器、Agent DAG 拓扑排序与环检测）+ 4 道经典算法（K 个一组反转链表、无重复最长子串、二叉树层序与 LCA、合并区间）。
+- **[ch07 · 后端与云原生底线八股精选](./ch07-后端与云原生底线八股精选.md)**（26 题）— Go 6 题（内存分配、Slice、Map/SwissTable、GMP/netpoller、GC、Channel）+ 计网/OS 5 题（TCP 挥手与状态、HTTP 演进、SSE/WS/长轮询、`epoll`、进程线程协程）+ 数据库/PG 5 题（B+ 树、索引失效、PG vs MySQL MVCC、悲观锁 vs 乐观锁、SQLite WAL）+ Redis/Kafka 4 题（缓存三大问题、双写一致、分布式锁、Kafka 不丢失）+ 云原生/安全/前端 6 题（Namespace/Cgroup、RWO PVC、Secret 热更、TLS 1.3 mTLS、纯 ASGI 中间件、前端 SSE 流式消费）。
+- **[ch08 · 高频并发工程与算法手撕精选](./ch08-高频并发工程与算法手撕精选.md)**（10 题，全部 10 份 Go 代码均通过 `go vet`/`go build`）— 6 道并发工程题（Worker Pool、并发安全 + TTL LRU Cache、令牌桶限流器、带退避重试的批量调用器、防 OOM 流式 SSE 解析器、Agent DAG 拓扑排序与环检测）+ 4 道经典算法（K 个一组反转链表、无重复最长子串、二叉树层序与 LCA、合并区间）。
 
 ### 四、简历映射与压力面应对（`ch09` · 20 题）
 
